@@ -244,3 +244,9 @@ Pearson is available as `--distance correlation` (distance = 1 - r).
 Use `evaluate --matrices /absolute/existing/matrices --outdir /absolute/new/output`
 to add this distance without rebuilding coverage. See the [Pearson contract](docs/BIN_COUNT_PEARSON.md)
 for undefined-profile diagnostics and saved-matrix validation.
+# Raw query chunk execution
+
+The raw_query entry now accepts `--query_chunk_size 100 --query_tmp_dir /disk`.
+Each Slurm task handles consecutive queries sequentially; every query's temporary
+geometry and files are removed before the next query. Final results remain under
+outdir/queries. See [the execution and resume contract](docs/RAW_QUERY_CHUNKS.md).

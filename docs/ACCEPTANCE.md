@@ -261,3 +261,9 @@ User follow-up locks final exclusion of unidentifiable mate references, with
 standalone provenance. Optional --mate-audit catalog filtering preserves original
 row IDs and rejects incomplete/error inventories. Capacity replacement is the
 only new sampling-policy parameter; no fallback guessing of unlabelled mates.
+# 2026-11-28 Raw query chunk acceptance
+
+Require numerical equality to single-query scoring; cleanup before the next query
+and on copy/score failure; failed-query continuation/retry, successful-result
+identity guards; native strict-v2 chunk-tail, full-roster collect, stub and resume.
+No real analysis or Slurm launch. See [RAW_QUERY_CHUNKS](RAW_QUERY_CHUNKS.md).

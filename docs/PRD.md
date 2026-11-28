@@ -1,5 +1,11 @@
 # Product requirements
 
+## 2026-11-28 Raw query chunks and immediate cleanup
+
+User requires one Slurm process per manifest chunk and immediate per-query
+temporary/geometry-cache cleanup. Preserve global query IDs, numerical methods,
+results and explicit failure semantics. Contract: [RAW_QUERY_CHUNKS](RAW_QUERY_CHUNKS.md).
+
 ## 2026-11-21 Computed chunked CRAM SQL index
 
 User requests rebuilding the three-input catalog with program-calculated depth,

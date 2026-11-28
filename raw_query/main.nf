@@ -12,6 +12,8 @@ workflow {
         error '--diagnostics must be true or false'
     if (params.diagnostics_cpus.toInteger() < 1 || params.query_cpus.toInteger() < 1)
         error 'CPU parameters must be positive'
+    if (!(params.query_chunk_size.toString() ==~ /[1-9][0-9]*/))
+        error '--query_chunk_size must be a positive integer'
     RAW_CRAM_QUERIES(
         channel.value(file(params.manifest, checkIfExists: true)),
         channel.value(file(params.index, checkIfExists: true)),

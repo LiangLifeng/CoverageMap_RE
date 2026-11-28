@@ -297,10 +297,11 @@ def plan(args):
             payload = base64.b64encode(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).decode()
             records.append(dict(query_id=qid, payload=payload, inputs="|".join(dict.fromkeys(dependencies))))
             roster.append(dict(query_id=qid, Sample=query.get("Sample", ""), GCFID=query.get("GCFID", ""),
-                               manifest_depth=query.get("Depth", "")))
+                               manifest_depth=query.get("Depth", ""),
+                               query_spec_identity=hashlib.sha256(json.dumps(spec, sort_keys=True, allow_nan=False).encode()).hexdigest()))
         table(output / "tasks.tsv", ("query_id", "payload", "inputs"), records)
         dump(output / "roster.json", roster)
-    print(f"Planned {len(records)} query processes", flush=True)
+    print(f"Planned {len(records)} queries", flush=True)
 
 
 def calculate(spec, output, *, extractor=extract_once):
@@ -646,10 +647,23 @@ def score(args):
 def collect(args):
     methods = parse_methods(getattr(args, "jaccard_methods", "normal"))
     roster = json.loads(Path(args.roster).read_text())
+    require_marker = getattr(args, 'require_execution_marker', False)
+    if require_marker:
+        from bin.raw_query_chunk import code_identity
+        expected_code = code_identity(Path(__file__).resolve().parent)
     rows = []
     for query in roster:
-        summary = Path(args.results_root) / query["query_id"] / "summary.json"
-        rows.append(json.loads(summary.read_text()) if summary.is_file() else
+        directory = Path(args.results_root) / query["query_id"]
+        summary = directory / "summary.json"
+        committed = True
+        if require_marker:
+            marker = directory / 'execution.json'
+            saved = json.loads(marker.read_text()) if marker.is_file() else {}
+            committed = (saved.get('schema') == 'raw-query-chunk-result-1'
+                         and saved.get('spec_identity') == query.get('query_spec_identity')
+                         and saved.get('code_identity') == expected_code
+                         and saved.get('stub') == getattr(args, 'chunk_stub', False))
+        rows.append(json.loads(summary.read_text()) if committed and summary.is_file() else
                     dict(query, status="ERROR", error="See Nextflow task log/work directory",
                          detection_status="NOT_EVALUATED"))
     output = Path(args.output)
@@ -664,13 +678,14 @@ def collect(args):
     for row in rows:
         directory = Path(args.results_root) / row["query_id"]
         saved = directory / "decision_methods.tsv"
-        method_rows.extend(read_rows(saved) if saved.is_file() else [
+        usable = not require_marker or row['result_source'] == 'SCORE'
+        method_rows.extend(read_rows(saved) if usable and saved.is_file() else [
             dict(query_id=row["query_id"], Sample=row.get("Sample", ""), GCFID=row.get("GCFID", ""),
                  status=row["status"], method=method, method_status="missing_query_method_result",
                  jaccard_decision="NOT_EVALUATED", pearson_decision="NOT_EVALUATED",
                  detection_status="NOT_EVALUATED") for method in methods])
         saved = directory / "sensitivity.tsv"
-        sensitivity_rows.extend(read_rows(saved) if saved.is_file() else [
+        sensitivity_rows.extend(read_rows(saved) if usable and saved.is_file() else [
             dict(row, jaccard_coverage_threshold=tau) for tau in thresholds(
                 getattr(args, "jaccard_coverage_threshold", 0),
                 getattr(args, "jaccard_coverage_thresholds", None))])
@@ -732,6 +747,8 @@ def main():
     c.add_argument("--roster", type=Path, required=True)
     c.add_argument("--results-root", type=Path, required=True)
     c.add_argument("--output", type=Path, required=True)
+    c.add_argument('--require-execution-marker', action='store_true')
+    c.add_argument('--chunk-stub', action='store_true')
     for stage in (p, c):
         stage.add_argument("--jaccard-methods", default="normal")
         stage.add_argument("--jaccard-coverage-thresholds")

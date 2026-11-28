@@ -266,3 +266,9 @@ User follow-up locks final exclusion of unidentifiable mate references, with
 standalone provenance. Optional --mate-audit catalog filtering preserves original
 row IDs and rejects incomplete/error inventories. Capacity replacement is the
 only new sampling-policy parameter; no fallback guessing of unlabelled mates.
+# 2026-11-28 Raw query chunk interface
+
+Manifest columns/results stay compatible. query_chunk_size positive/default100;
+query_tmp_dir default/disk; query_cpus per sequential chunk. Completed-query
+identity marker prevents partial/stale output reuse. New outdir required for
+changed successful identities. See [RAW_QUERY_CHUNKS](RAW_QUERY_CHUNKS.md).

@@ -219,3 +219,8 @@ User follow-up locks final exclusion of unidentifiable mate references, with
 standalone provenance. Optional --mate-audit catalog filtering preserves original
 row IDs and rejects incomplete/error inventories. Capacity replacement is the
 only new sampling-policy parameter; no fallback guessing of unlabelled mates.
+# 2026-11-28 Raw query chunk extension
+
+Original plan → consecutive bounded chunks → sequential isolated score children
+with per-query scratch cleanup and durable results → full-roster collection and
+existing Diagnostics. See [RAW_QUERY_CHUNKS](RAW_QUERY_CHUNKS.md).

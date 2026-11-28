@@ -32,6 +32,7 @@ def test_raw_native_methods_diagnostics_resume(tmp_path):
             '--query_cpus', '1', '--diagnostics_cpus', '1', '--min_samples', '0',
             '--diagnostics_bin_dir', str(Path(sys.executable).parent),
             '--geometry_cache_dir', str(tmp_path / 'shared-cache'),
+            '--query_tmp_dir', str(tmp_path),
             '--jaccard_methods', 'normal,empirical,minimum,bootstrap',
             '--bootstrap_replicates', '100', '--jaccard_coverage_thresholds', 'default',
             '--diagnostics', 'true']
@@ -39,20 +40,21 @@ def test_raw_native_methods_diagnostics_resume(tmp_path):
     for number, extra in enumerate([[], ['-resume'], ['--sampling_unit', 'fragment'],
         ['--sampling_unit','read','--insufficient_reference_policy','replace']], 1):
         trace = tmp_path / f'trace-{number}.tsv'
-        command = base + ['-with-trace', str(trace)] + extra
+        result_dir = tmp_path / ('results' if number <= 2 else f'results-{number}')
+        command = base + ['--outdir', str(result_dir), '-with-trace', str(trace)] + extra
         result = subprocess.run(command, cwd=tmp_path, env=env, text=True,
                                 capture_output=True, timeout=180)
         (tmp_path / f'command-{number}.json').write_text(json.dumps(command, indent=2))
         (tmp_path / f'console-{number}.log').write_text(result.stdout + result.stderr)
         assert result.returncode == 0, result.stdout + result.stderr
         with trace.open() as handle:
-            scores = [r for r in csv.DictReader(handle, delimiter='\t') if 'RAW_QUERY_SCORE' in r['name']]
+            scores = [r for r in csv.DictReader(handle, delimiter='\t') if 'RAW_QUERY_CHUNK (' in r['name']]
         assert len(scores) == 1
         assert scores[0]['status'] == ('CACHED' if number == 2 else 'COMPLETED')
-        summary = json.loads((tmp_path / 'results/queries/q00000001/summary.json').read_text())
+        summary = json.loads((result_dir / 'queries/q00000001/summary.json').read_text())
         assert summary['requested_draws'] == summary['valid_draws'] == 11
-        assert list((tmp_path / 'results/diagnostics').rglob('*.png'))
-        with (tmp_path / 'results/collected/decision_methods.tsv').open() as handle:
+        assert list((result_dir / 'diagnostics').rglob('*.png'))
+        with (result_dir / 'collected/decision_methods.tsv').open() as handle:
             methods = list(csv.DictReader(handle, delimiter='\t'))
         assert len(methods) == 4
 
