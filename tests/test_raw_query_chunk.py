@@ -130,6 +130,18 @@ def test_child_killed_before_receipt_is_error_and_temp_is_cleaned(tmp_path, monk
     assert not list(opts.temp_root.iterdir())
 
 
+def test_real_score_error_is_collectable(tmp_path):
+    spec, _ = _fixture(tmp_path)
+    Path(spec['query']['CramPath']).write_text('broken input')
+    opts = options(tmp_path, [spec])
+    assert chunk.run(opts) == 1
+    collect(SimpleNamespace(roster=tmp_path/'plan/roster.json', results_root=opts.results_root,
+                            output=tmp_path/'collected', require_execution_marker=True, chunk_stub=False))
+    completion = json.loads((tmp_path/'collected/completion.json').read_text())
+    assert completion['ERROR'] == 1 and completion['completion_status']=='PARTIAL_FAILURE'
+    assert not list(opts.temp_root.iterdir())
+
+
 @pytest.mark.parametrize('ids', [[], ['../../oops'], ['q00000001', 'q00000001']])
 def test_invalid_chunk_rejected_before_output(tmp_path, ids):
     opts = options(tmp_path, [dict(query_id=qid) for qid in ids])

@@ -624,7 +624,9 @@ def score(args):
         try:
             summary = calculate(spec, output)
         except (OSError, ValueError, OverflowError) as error:
-            summary = dict(query_id=spec["query_id"], status="ERROR", error=str(error))
+            summary = dict(query_id=spec["query_id"], Sample=spec['query'].get('Sample', ''),
+                           GCFID=spec['query'].get('GCFID', ''), status="ERROR", error=str(error),
+                           detection_status='NOT_EVALUATED')
     finalize_m5_audit(output)
     if not (output / "decision_methods.tsv").exists():
         unscored_outputs(output, summary, spec["config"])
@@ -670,6 +672,8 @@ def collect(args):
     output.mkdir()
     for row in rows:
         failed = row["status"] in ("TASK_FAILED", "ERROR")
+        if failed:
+            row.setdefault('detection_status', 'NOT_EVALUATED')
         row.update(query_exit_code=1 if failed else 0, result_source="NO_RECEIPT" if failed else "SCORE")
     table(output / "summary.tsv", SUMMARY, rows)
     dump(output / "summary.json", rows)
