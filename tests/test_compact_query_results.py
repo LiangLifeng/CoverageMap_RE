@@ -151,3 +151,32 @@ def test_compact_missing_result_is_not_a_negative(tmp_path):
         output=tmp_path/'collected', require_execution_marker=True, chunk_stub=False, result_storage='compact'))
     row, = read_rows(tmp_path/'collected/summary.tsv')
     assert row['status'] == 'ERROR' and row['detection_status'] == 'NOT_EVALUATED'
+
+
+@pytest.mark.parametrize('level', ['compact', 'lossless'])
+def test_saved_method_cli_from_unrelated_directory_without_source_reads(tmp_path, level):
+    import os
+    import subprocess
+    import sys
+    spec, _ = _fixture(tmp_path)
+    opts = run_options(tmp_path, spec, level, 'run')
+    assert chunk.run(opts) == 0
+    # Review must use saved evidence, even when the original alignment is unavailable.
+    Path(spec['query']['CramPath']).unlink()
+    cwd = tmp_path / 'unrelated'
+    cwd.mkdir()
+    script = Path(__file__).resolve().parents[1] / 'bin/query_decision_methods.py'
+    target = cwd / 'review.tsv.gz'
+    environment = dict(os.environ)
+    environment.pop('PYTHONPATH', None)
+    command = [sys.executable, '-B', str(script), '--run-dir', str(opts.results_root.parent),
+               '--out', str(target), '--methods', 'normal,minimum', '--bootstrap-replicates', '100']
+    result = subprocess.run(command, cwd=cwd, env=environment, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = (compact.load(opts.results_root/spec['query_id'])['methods']
+        if level == 'compact' else read_rows(opts.results_root/spec['query_id']/'decision_methods.tsv'))
+    actual = read_rows(target)
+    # The producer's method table precedes final COMPLETE_WITH_GAPS normalization.
+    # Replay uses the final receipt status; statistical values and decisions are identical.
+    assert [{k: v for k, v in row.items() if k != 'status'} for row in actual] == [
+        {k: v for k, v in row.items() if k != 'status'} for row in expected]

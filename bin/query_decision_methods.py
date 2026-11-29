@@ -15,6 +15,9 @@ import json
 import math
 from pathlib import Path
 from statistics import NormalDist
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 
@@ -215,8 +218,8 @@ def evaluate_saved(directory, summary, *, methods='normal', alpha=.05,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', type=Path, required=True,
-                        help='Completed v2 query output root with queries/<query_id>/summary.json')
-    parser.add_argument('--out', type=Path, required=True, help='New TSV output path')
+                        help='Query output root containing compact or full query results')
+    parser.add_argument('--out', type=Path, required=True, help='New TSV output path; .gz compresses the export')
     parser.add_argument('--methods', default='normal,empirical,minimum,bootstrap')
     parser.add_argument('--alpha', type=float, default=.05)
     parser.add_argument('--bootstrap-replicates', type=int, default=1000)
@@ -231,7 +234,8 @@ def main():
     if args.out.exists():
         parser.error('Output already exists; choose a new file')
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open('w', encoding='utf-8', newline='') as handle:
+    opener = gzip.open if args.out.suffix == '.gz' else open
+    with opener(args.out, 'wt', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS, delimiter='\t',
                                 lineterminator='\n', extrasaction='raise')
         writer.writeheader()
