@@ -14,9 +14,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bin.result_storage import compact_result, validate_storage
+from bin.result_storage import compact_result, validate_storage, artifact_path, read_text
+from bin import compact_query_results as compact
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 SCHEMA = 'raw-query-chunk-result-1'
 
 
@@ -54,7 +55,7 @@ def failure_receipt(output, spec, code):
                    GCFID=spec['query'].get('GCFID', ''), status='ERROR',
                    detection_status='NOT_EVALUATED', error=f'Scorer exited {code} without a receipt')
     else:
-        row = json.loads(summary.read_text())
+        row = json.loads(read_text(summary))
         if not code or row.get('status') == 'ERROR':
             return
         row.update(status='ERROR', detection_status='NOT_EVALUATED', error=f'Scorer exited {code}')
@@ -68,33 +69,46 @@ def failure_receipt(output, spec, code):
 def preserve_failure(source, audit):
     audit.mkdir(parents=True, exist_ok=True)
     for name in ('summary.json', 'summary.tsv', 'score.stderr.log', 'score.stdout.log', 'execution.json'):
-        if (source / name).is_file():
-            shutil.copyfile(source / name, audit / name)
+        path = artifact_path(source / name)
+        if path.is_file():
+            shutil.copyfile(path, audit / path.name)
 
 
 def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir, code_hash, stub,
-              result_storage='lossless'):
+              result_storage='compact', batch_parameters=None):
     qid = spec['query_id']
     identity = hashlib.sha256(json.dumps(
         [SCHEMA, code_hash, threads, stub, result_storage, spec], sort_keys=True, allow_nan=False).encode()).hexdigest()
     destination, audit = results_root / qid, failure_root / qid
     if destination.exists() or destination.is_symlink():
-        marker = destination / 'execution.json'
+        if destination.is_symlink():
+            raise ValueError(f'Unowned result {destination}; use a fresh outdir')
+        if result_storage == 'compact':
+            previous = compact.load(destination, parameters=batch_parameters)
+            saved = previous['execution']
+            if saved.get('identity') != identity and saved['exit_code'] == 0:
+                raise ValueError(f'Result identity changed for {qid}; use a fresh outdir')
+            if saved['exit_code'] == 0:
+                print(f'REUSED {qid}', flush=True)
+                return dict(query_id=qid, exit_code=0, reused=True, result_dir=str(destination))
+            shutil.rmtree(destination)  # Only a validated owned failed compact result.
+    if destination.exists():
+        marker = artifact_path(destination / 'execution.json')
         if destination.is_symlink() or not marker.is_file():
             raise ValueError(f'Incomplete or unowned result {destination}; use a fresh outdir')
-        saved = json.loads(marker.read_text())
+        saved = json.loads(read_text(marker))
         if saved.get('schema') != SCHEMA or (saved.get('identity') != identity and saved.get('exit_code') == 0):
             raise ValueError(f'Result identity changed for {qid}; use a fresh outdir')
-        summary = destination / 'summary.json'
+        summary = artifact_path(destination / 'summary.json')
         if not summary.is_file():
             raise ValueError(f'Missing receipt for {qid}; use a fresh outdir')
-        row = json.loads(summary.read_text())
+        row = json.loads(read_text(summary))
         if row.get('query_id') != qid:
             raise ValueError(f'Wrong result identity for {qid}')
         if saved['exit_code'] == 0:
-            if row['status'] == 'ERROR' or not (destination / 'decision_methods.tsv').is_file():
+            if row['status'] == 'ERROR' or not artifact_path(destination / 'decision_methods.tsv').is_file():
                 raise ValueError(f'Incomplete successful result for {qid}; use a fresh outdir')
-            if saved.get('result_storage') == 'lossless' and not (destination / 'result_storage.json').is_file():
+            if saved.get('result_storage') == 'lossless' and not artifact_path(destination / 'result_storage.json').is_file():
                 raise ValueError(f'Missing result storage manifest for {qid}')
             validate_storage(destination)
             print(f'REUSED {qid}', flush=True)
@@ -107,11 +121,12 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
         working = Path(temporary)
         runtime_spec = json.loads(json.dumps(spec))
         runtime_spec['config'].update(geometry_cache_dir=str(working / 'geometry'), threads=threads)
+        runtime_spec['config']['result_storage'] = result_storage
         spec_path, output = working / 'spec.json', working / 'result'
         spec_path.write_text(json.dumps(runtime_spec, sort_keys=True, allow_nan=False))
         (working / 'tmp').mkdir()
         command = [sys.executable, str(code_dir / 'raw_cram_query.py'), 'score',
-                   '--spec', str(spec_path), '--output', str(output), '--failure-audit-dir', str(audit)]
+                   '--spec', str(spec_path), '--output', str(output)]
         if stub:
             command.append('--stub')
         environment = dict(os.environ, TMPDIR=str(working / 'tmp'), PYTHONDONTWRITEBYTECODE='1')
@@ -125,16 +140,25 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
             code = code or 1
         shutil.copyfile(working / 'stdout', output / 'score.stdout.log')
         shutil.copyfile(working / 'stderr', output / 'score.stderr.log')
+        execution = dict(schema=SCHEMA, identity=identity, spec_identity=spec_identity(spec),
+                         code_identity=code_hash, stub=stub, exit_code=code,
+                         result_storage=result_storage)
+        if result_storage == 'compact':
+            # A killed child may have no method receipt. Make unscored evidence explicit.
+            if not (output / 'decision_methods.tsv').is_file():
+                from bin.raw_query_outputs import unscored_outputs
+                summary = json.loads((output / 'summary.json').read_text())
+                unscored_outputs(output, summary, runtime_spec['config'])
+            compact.publish(output, destination, spec, execution)
+        if result_storage != 'compact':
+            (output / 'execution.json').write_text(json.dumps(execution, sort_keys=True) + '\n')
         if result_storage == 'lossless':
             compact_result(output, destination, results_root.parent / 'coordinates', spec,
                            successful=code == 0)
         # Commit each final result to shared storage before deleting this query's scratch.
-        shutil.copytree(output, destination)
-        (destination / 'execution.json').write_text(json.dumps(dict(
-            schema=SCHEMA, identity=identity, spec_identity=spec_identity(spec),
-            code_identity=code_hash, stub=stub, exit_code=code,
-            result_storage=result_storage), sort_keys=True) + '\n')
-        if code:
+        if result_storage != 'compact':
+            shutil.copytree(output, destination)
+        if code and result_storage != 'compact':
             preserve_failure(destination, audit)
     # This line, and therefore the next query, is reached only after cleanup succeeds.
     print(f'CLEANED {qid} exit={code}', flush=True)
@@ -144,18 +168,23 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
 def run(args):
     if args.threads < 1:
         raise ValueError('threads must be positive')
-    result_storage = getattr(args, 'result_storage', 'lossless')
-    if result_storage not in ('lossless', 'legacy'):
-        raise ValueError('result-storage must be lossless or legacy')
+    result_storage = getattr(args, 'result_storage', 'compact')
+    if result_storage not in ('compact', 'lossless'):
+        raise ValueError('result-storage must be compact or lossless')
     temporary = args.temp_root.resolve(strict=True)
     if not temporary.is_dir():
         raise ValueError('temp-root must be an existing directory')
     specs = load_specs(args.payloads)
     results, failures = args.results_root.resolve(), args.failure_root.resolve()
     results.mkdir(parents=True, exist_ok=True)
-    failures.mkdir(parents=True, exist_ok=True)
+    if result_storage != 'compact':
+        failures.mkdir(parents=True, exist_ok=True)
     code_dir = Path(__file__).resolve().parent
     code_hash = code_identity(code_dir)
+    if any(item['config'] != specs[0]['config'] for item in specs):
+        raise ValueError('Batch requires one common configuration')
+    batch_parameters = compact.shared_parameters(results.parent, specs[0]['config'], code_identity=code_hash,
+                              threads=args.threads, stub=args.stub, result_storage=result_storage)
     failed = False
     with args.receipts.open('x', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=['query_id', 'exit_code', 'reused', 'result_dir'],
@@ -164,7 +193,8 @@ def run(args):
         for spec in specs:
             row = run_query(spec, results_root=results, failure_root=failures,
                             temp_root=temporary, threads=args.threads, code_dir=code_dir,
-                            code_hash=code_hash, stub=args.stub, result_storage=result_storage)
+                            code_hash=code_hash, stub=args.stub, result_storage=result_storage,
+                            batch_parameters=batch_parameters)
             writer.writerow(row)
             handle.flush()
             failed |= row['exit_code'] != 0
@@ -178,7 +208,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--threads', type=int, required=True)
     parser.add_argument('--stub', action='store_true')
-    parser.add_argument('--result-storage', choices=('lossless', 'legacy'), default='lossless')
+    parser.add_argument('--result-storage', choices=('compact', 'lossless'), default='compact')
     args = parser.parse_args()
     try:
         return run(args)

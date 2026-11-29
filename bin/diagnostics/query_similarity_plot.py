@@ -19,7 +19,7 @@ from tempfile import NamedTemporaryFile
 from textwrap import shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from result_storage import has_array, open_array
+from result_storage import has_array, open_array, artifact_path
 
 VERSION = '1.3.1'
 METRICS = {'jaccard': ('Jaccard similarity', 0.0), 'pearson': ('Pearson r', -1.0)}
@@ -37,7 +37,8 @@ def sha(path):
 
 
 def read_table(path, fields, compressed=False):
-    opener = gzip.open if compressed else open
+    path = artifact_path(path)
+    opener = gzip.open if compressed or path.suffix == ".gz" else open
     with opener(path, 'rt', encoding='utf-8', newline='') as handle:
         reader = csv.DictReader(handle, delimiter='\t', strict=True)
         if (not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames)
@@ -116,7 +117,7 @@ def load_nulls(path, expected=100):
 
 def plot_data(row, source):
     path, task_summary = source
-    if task_summary is not None and task_summary.is_file():
+    if task_summary is not None and artifact_path(task_summary).is_file():
         saved, = read_table(task_summary, IDENTITY)
         keys = (*IDENTITY, 'actual_query_coverage', 'gcf_reference_length', 'windows', 'arm',
                 *(f'{m}_{f}' for m in METRICS for f in METRIC_FIELDS))

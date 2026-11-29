@@ -32,7 +32,7 @@ process RAW_QUERY_PLAN {
         --jaccard-coverage-threshold ${params.jaccard_coverage_threshold} ${grid} ${coverage} \
         --coverage-alignment-policy ${params.coverage_alignment_policy} \
         --jaccard-methods "${params.jaccard_methods}" \
-        --bootstrap-replicates ${params.bootstrap_replicates} --bootstrap-confidence ${params.bootstrap_confidence}
+        --bootstrap-replicates ${params.bootstrap_replicates} --bootstrap-confidence ${params.bootstrap_confidence} --result-storage ${params.result_storage}
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_cram_query.py: \$(raw_cram_query.py --version)
@@ -57,7 +57,7 @@ process RAW_QUERY_PLAN {
         --jaccard-coverage-threshold ${params.jaccard_coverage_threshold} ${grid} ${coverage} \
         --coverage-alignment-policy ${params.coverage_alignment_policy} \
         --jaccard-methods "${params.jaccard_methods}" \
-        --bootstrap-replicates ${params.bootstrap_replicates} --bootstrap-confidence ${params.bootstrap_confidence}
+        --bootstrap-replicates ${params.bootstrap_replicates} --bootstrap-confidence ${params.bootstrap_confidence} --result-storage ${params.result_storage}
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_cram_query.py: "stub"

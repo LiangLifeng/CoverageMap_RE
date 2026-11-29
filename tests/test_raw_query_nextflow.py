@@ -4,6 +4,7 @@ Set COVERAGEMAP_TEST_NEXTFLOW to the official Nextflow executable to opt in.
 No real database or clinical manifest is used.
 """
 import csv
+import gzip
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 
 import pytest
+from bin.result_storage import read_text, artifact_path
 
 from test_raw_query_vnext import _fixture
 
@@ -35,7 +37,7 @@ def test_raw_native_methods_diagnostics_resume(tmp_path):
             '--query_tmp_dir', str(tmp_path),
             '--jaccard_methods', 'normal,empirical,minimum,bootstrap',
             '--bootstrap_replicates', '100', '--jaccard_coverage_thresholds', 'default',
-            '--diagnostics', 'true']
+            '--diagnostics', 'true', '--result_storage', 'lossless']
     env = dict(os.environ, NXF_SYNTAX_PARSER='v2', PYTHONDONTWRITEBYTECODE='1')
     for number, extra in enumerate([[], ['-resume'], ['--sampling_unit', 'fragment'],
         ['--sampling_unit','read','--insufficient_reference_policy','replace']], 1):
@@ -51,10 +53,10 @@ def test_raw_native_methods_diagnostics_resume(tmp_path):
             scores = [r for r in csv.DictReader(handle, delimiter='\t') if 'RAW_QUERY_CHUNK (' in r['name']]
         assert len(scores) == 1
         assert scores[0]['status'] == ('CACHED' if number == 2 else 'COMPLETED')
-        summary = json.loads((result_dir / 'queries/q00000001/summary.json').read_text())
+        summary = json.loads(read_text(result_dir / 'queries/q00000001/summary.json'))
         assert summary['requested_draws'] == summary['valid_draws'] == 11
         assert list((result_dir / 'diagnostics').rglob('*.png'))
-        with (result_dir / 'collected/decision_methods.tsv').open() as handle:
+        with gzip.open(result_dir / 'collected/decision_methods.tsv.gz','rt') as handle:
             methods = list(csv.DictReader(handle, delimiter='\t'))
         assert len(methods) == 4
 

@@ -1,5 +1,6 @@
 """Legacy query feature adapters over the same in-memory raw-CRAM draws."""
 import csv
+import gzip
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +56,9 @@ def unscored_outputs(output, summary, config):
 
 
 def read_rows(path):
-    with Path(path).open(newline="") as handle:
+    from bin.result_storage import artifact_path
+    path = artifact_path(path)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", newline="") as handle:
         return list(csv.DictReader(handle, delimiter="\t"))
 

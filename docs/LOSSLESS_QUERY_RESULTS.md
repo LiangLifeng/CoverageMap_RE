@@ -1,4 +1,7 @@
-# Lossless query results — 2026-11-29
+# Historical lossless query results — 2026-11-29
+
+The following describes the parent release a6bb3dc. The current branch adds
+compact retention and gzip metadata; see [current contract](COMPACT_QUERY_RESULTS.md).
 
 User authorizes an independent branch and new NHB deployment/test only. Base d25c9d7. Old source and existing outputs remain untouched; no real manifest rerun or GitHub publication.
 

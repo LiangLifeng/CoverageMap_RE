@@ -10,6 +10,7 @@ import pytest
 
 from bin import raw_query_chunk as chunk
 from bin.raw_cram_query import score, collect
+from bin.result_storage import read_text, artifact_path
 from test_raw_query_vnext import _fixture
 
 
@@ -20,7 +21,7 @@ def options(tmp_path, specs, *, name='receipts.tsv'):
     scratch.mkdir(exist_ok=True)
     return SimpleNamespace(payloads=payloads, results_root=tmp_path / 'results',
                            failure_root=tmp_path / 'failures', temp_root=scratch,
-                           threads=1, stub=False, receipts=tmp_path / name)
+                           threads=1, stub=False, receipts=tmp_path / name, result_storage="lossless")
 
 
 def test_actual_results_equal_single_query_and_cleanup(tmp_path):
@@ -44,7 +45,7 @@ def test_actual_results_equal_single_query_and_cleanup(tmp_path):
         if path.is_file():
             assert path.read_bytes() == (exported / path.relative_to(baseline)).read_bytes()
     for name in ('decision_methods.tsv', 'sensitivity.tsv', 'summary.tsv'):
-        assert (actual / name).read_text() == (baseline / name).read_text()
+        assert read_text(actual / name) == (baseline / name).read_text()
     assert list(opts.temp_root.iterdir()) == [sentinel]
     # The runner never deletes or writes into an existing shared cache.
     before = sorted(Path(spec['config']['geometry_cache_dir']).glob('*'))
@@ -58,13 +59,13 @@ def test_storage_mode_and_missing_manifest_never_reuse_success(tmp_path):
     spec, _ = _fixture(tmp_path)
     opts = options(tmp_path,[spec])
     assert chunk.run(opts) == 0
-    opts.result_storage = 'legacy'
+    opts.result_storage = 'compact'
     opts.receipts = tmp_path/'wrong-mode.tsv'
-    with pytest.raises(ValueError,match='identity changed'):
+    with pytest.raises(ValueError,match='identity changed|parameters/code changed'):
         chunk.run(opts)
     opts.result_storage = 'lossless'
     opts.receipts = tmp_path/'missing-manifest.tsv'
-    (opts.results_root/spec['query_id']/'result_storage.json').unlink()
+    artifact_path(opts.results_root/spec['query_id']/'result_storage.json').unlink()
     with pytest.raises(ValueError,match='Missing result storage manifest'):
         chunk.run(opts)
 
@@ -106,7 +107,7 @@ def test_cleanup_happens_before_next_child_and_failed_query_continues(tmp_path, 
     assert chunk.run(opts) == 1
     assert len(previous) == 3
     assert not list(opts.temp_root.iterdir())
-    assert (opts.failure_root / 'q00000002/summary.json').is_file()
+    assert artifact_path(opts.failure_root / 'q00000002/summary.json').is_file()
     opts.receipts = tmp_path / 'retry.tsv'
     assert chunk.run(opts) == 1
     assert len(previous) == 4  # Healthy queries survived the failed chunk and were reused.
@@ -128,12 +129,12 @@ def test_changed_identity_never_overwrites_existing_result(tmp_path):
     spec, _ = _fixture(tmp_path)
     opts = options(tmp_path, [spec])
     assert chunk.run(opts) == 0
-    original = (opts.results_root / spec['query_id'] / 'execution.json').read_bytes()
+    original = read_text(opts.results_root / spec['query_id'] / 'execution.json')
     spec['config']['seed'] += 1
     opts = options(tmp_path, [spec], name='changed.tsv')
-    with pytest.raises(ValueError, match='identity changed'):
+    with pytest.raises(ValueError, match='identity changed|parameters/code changed'):
         chunk.run(opts)
-    assert (opts.results_root / spec['query_id'] / 'execution.json').read_bytes() == original
+    assert read_text(opts.results_root / spec['query_id'] / 'execution.json') == original
 
 
 def test_collector_rejects_stale_or_partial_query_commit(tmp_path):
@@ -157,7 +158,7 @@ def test_child_killed_before_receipt_is_error_and_temp_is_cleaned(tmp_path, monk
     opts = options(tmp_path, [spec])
     monkeypatch.setattr(chunk.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=-9))
     assert chunk.run(opts) == 1
-    row = json.loads((opts.results_root/spec['query_id']/'summary.json').read_text())
+    row = json.loads(read_text(opts.results_root/spec['query_id']/'summary.json'))
     assert row['status']=='ERROR' and row['detection_status']=='NOT_EVALUATED'
     assert not list(opts.temp_root.iterdir())
 

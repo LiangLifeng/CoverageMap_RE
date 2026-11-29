@@ -70,7 +70,7 @@ def test_shared_coordinate_pool_query_evidence_and_portability(tmp_path):
     pool = tmp_path/'run/coordinates'
     assert len(list(pool.iterdir())) == 1
     assert not (first/'edges.npy.gz').exists()
-    assert json.loads((second/'layout.json').read_text())['missing_query_header_contigs']
+    assert json.loads(storage.read_text(second/'layout.json'))['missing_query_header_contigs']
     # A Nextflow directory symlink must resolve before following the relative pool locator.
     staged = tmp_path/'staged'
     staged.symlink_to(first, target_is_directory=True)
@@ -101,7 +101,7 @@ def test_atomic_coordinate_race_and_incomplete_pool_rejected(tmp_path):
     for result in results:
         storage.validate_storage(result)
     shared, = pool.iterdir()
-    (shared/'coordinates.json').unlink()
+    storage.artifact_path(shared/'coordinates.json').unlink()
     third, _ = coordinates(tmp_path, 'third')
     with pytest.raises(ValueError,match='Incomplete shared'):
         publish(tmp_path,third,spec,'q00000003')
@@ -136,9 +136,10 @@ def test_missing_corrupt_and_invalid_locator_fail_without_scratch_leak(tmp_path)
         storage.has_array(result,'query_windows.npy')
     with pytest.raises(FileNotFoundError):
         storage.validate_storage(result)
-    saved = json.loads((result/storage.MANIFEST).read_text())
+    saved = json.loads(storage.read_text(result/storage.MANIFEST))
     saved['coordinates']['path'] = '/somewhere/else'
-    (result/storage.MANIFEST).write_text(json.dumps(saved))
+    with gzip.open(storage.artifact_path(result/storage.MANIFEST),'wt') as handle:
+        json.dump(saved,handle)
     with pytest.raises(ValueError,match='locator'):
         storage.result_file(result,'edges.npy')
 

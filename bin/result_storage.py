@@ -18,6 +18,18 @@ COORD_FILES = ('edges.npy', 'window_lengths.npy', 'windows.tsv')
 BLOCK = 1024 * 1024
 
 
+def artifact_path(path):
+    path = Path(path)
+    return path if path.is_file() else Path(str(path) + '.gz')
+
+
+def read_text(path):
+    path = artifact_path(path)
+    opener = gzip.open if path.suffix == '.gz' else open
+    with opener(path, 'rt') as handle:
+        return handle.read()
+
+
 def json_bytes(value):
     return (json.dumps(value, sort_keys=True, allow_nan=False) + '\n').encode()
 
@@ -40,10 +52,10 @@ def _coordinate_description(directory, spec):
 
 
 def _check_coordinates(directory, expected):
-    marker = directory / 'coordinates.json'
+    marker = artifact_path(directory / 'coordinates.json')
     if directory.is_symlink() or not marker.is_file():
         raise ValueError(f'Incomplete shared coordinates: {directory}')
-    if json.loads(marker.read_text()) != expected:
+    if json.loads(read_text(marker)) != expected:
         raise ValueError(f'Shared coordinate identity mismatch: {directory}')
     if not all((directory / (name + '.gz')).is_file() for name in COORD_FILES):
         raise ValueError(f'Missing shared coordinate file: {directory}')
@@ -63,7 +75,8 @@ def _publish_coordinates(directory, root, description):
         pending = Path(name)
         for filename in COORD_FILES:
             gzip_file(directory / filename, pending / (filename + '.gz'))
-        (pending / 'coordinates.json').write_bytes(json_bytes(description))
+        with gzip.open(pending / 'coordinates.json.gz', 'wb') as handle:
+            handle.write(json_bytes(description))
         try:
             os.rename(pending, final)
         except OSError as error:
@@ -97,15 +110,24 @@ def compact_result(directory, destination, coordinates_root, spec, *, successful
         gzip_file(directory / 'windows.tsv', directory / 'windows.tsv.gz')
         (directory / 'windows.tsv').unlink()
         local_texts.append('windows.tsv')
-    (directory / MANIFEST).write_bytes(json_bytes(dict(
-        schema=SCHEMA, arrays=arrays, local_texts=local_texts, coordinates=shared)))
+    texts = {}
+    for path in sorted(directory.rglob('*')):
+        if not path.is_file() or path.suffix not in ('.json', '.jsonl', '.tsv', '.log'):
+            continue
+        target = Path(str(path) + ('.raw.gz' if Path(str(path) + '.gz').exists() else '.gz'))
+        gzip_file(path, target)
+        texts[str(path.relative_to(directory))] = str(target.relative_to(directory))
+        path.unlink()
+    with gzip.open(directory / (MANIFEST + '.gz'), 'wb') as handle:
+        handle.write(json_bytes(dict(schema=SCHEMA, arrays=arrays, local_texts=local_texts,
+                                     coordinates=shared, texts=texts)))
 
 
 def _manifest(directory):
-    path = directory / MANIFEST
+    path = artifact_path(directory / MANIFEST)
     if not path.is_file():
         return None
-    saved = json.loads(path.read_text())
+    saved = json.loads(read_text(path))
     if saved.get('schema') != SCHEMA:
         raise ValueError(f'Unknown result storage schema: {path}')
     for key, suffix in (('arrays', '.npy'), ('local_texts', '.tsv')):
@@ -115,6 +137,11 @@ def _manifest(directory):
                     not name.endswith(suffix) for name in names) or
                 len(names) != len(set(names))):
             raise ValueError(f'Invalid storage file list: {path}')
+    for original, compressed in saved.get('texts', {}).items():
+        if any(Path(n).is_absolute() or '..' in Path(n).parts for n in (original, compressed)):
+            raise ValueError('Invalid compressed text path')
+        if not (directory / compressed).is_file():
+            raise FileNotFoundError(directory / compressed)
     return saved
 
 
@@ -221,12 +248,19 @@ def export_legacy(directory, output):
     names = [] if saved is None else saved['arrays'] + saved['local_texts']
     if saved is not None and saved.get('coordinates'):
         names += ['windows.tsv']
-    skip = {MANIFEST, *(name + '.gz' for name in names)}
+    texts = {} if saved is None else saved.get('texts', {})
+    skip = {MANIFEST, MANIFEST + '.gz', *(name + '.gz' for name in names), *texts.values()}
     # Claim ownership before copying so cleanup can never remove an existing path.
     output.mkdir()
     try:
         shutil.copytree(directory, output, dirs_exist_ok=True,
-                        ignore=lambda path, children: skip if Path(path) == directory else set())
+                        ignore=lambda path, children: [name for name in children
+                            if str((Path(path)/name).relative_to(directory)) in skip])
+        for original, compressed in texts.items():
+            target = output / original
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(directory / compressed, 'rb') as src, target.open('xb') as dest:
+                shutil.copyfileobj(src, dest, BLOCK)
         for name in names:
             source = result_file(directory, name)
             opener = gzip.open if source.suffix == '.gz' else open

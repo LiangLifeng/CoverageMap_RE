@@ -1,5 +1,11 @@
 # CLI
 
+## Compact retention (2026-11-29)
+
+One --result_storage compact|lossless selector, both compressed; compact is the
+default. Score-level evidence in one gzip per query; one batch parameter file.
+See [contract](COMPACT_QUERY_RESULTS.md) for contents, readers and validation.
+
 Geometry capture uses node-local temporary scratch by default. Optional
 `COVERAGEMAP_SPOOL_DIR` selects an existing absolute directory and
 `COVERAGEMAP_SPOOL_MIN_FREE_MIB` sets its nonnegative free-space reserve

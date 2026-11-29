@@ -1,5 +1,11 @@
 # Product requirements
 
+## Compact retention (2026-11-29)
+
+One --result_storage compact|lossless selector, both compressed; compact is the
+default. Score-level evidence in one gzip per query; one batch parameter file.
+See [contract](COMPACT_QUERY_RESULTS.md) for contents, readers and validation.
+
 ## 2026-11-28 Raw query chunks and immediate cleanup
 
 User requires one Slurm process per manifest chunk and immediate per-query

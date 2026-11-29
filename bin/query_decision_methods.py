@@ -198,6 +198,12 @@ def evaluate_saved(directory, summary, *, methods='normal', alpha=.05,
                    bootstrap_replicates=1000, bootstrap_confidence=.95, seed=401):
     """Score a finished query without decoding BAM/CRAM or changing its draws."""
     directory = Path(directory)
+    from bin import compact_query_results as compact
+    if (directory / compact.FILE).is_file():
+        evidence = compact.load(directory)
+        return evaluate(summary, evidence['draws'], evidence['null'], methods=methods, alpha=alpha,
+                        bootstrap_replicates=bootstrap_replicates,
+                        bootstrap_confidence=bootstrap_confidence, seed=seed)
     draws_file, null_file = directory/'draws.tsv.gz', directory/'null.tsv.gz'
     draws, nulls = (_read_table(draws_file), _read_table(null_file)) if (
         draws_file.is_file() and null_file.is_file()) else ([], [])
@@ -232,10 +238,18 @@ def main():
         for directory in sorted(root.iterdir()):
             if not directory.is_dir():
                 continue
-            summary_file = directory/'summary.json'
+            from bin import compact_query_results as compact
+            from bin.result_storage import artifact_path, read_text
+            if (directory / compact.FILE).is_file():
+                evidence = compact.load(directory)
+                writer.writerows(evaluate(evidence['result'], evidence['draws'], evidence['null'],
+                    methods=args.methods, alpha=args.alpha, bootstrap_replicates=args.bootstrap_replicates,
+                    bootstrap_confidence=args.bootstrap_confidence, seed=args.seed))
+                continue
+            summary_file = artifact_path(directory/'summary.json')
             if not summary_file.is_file():
                 raise ValueError('Missing completed query summary: ' + str(directory))
-            summary = json.loads(summary_file.read_text())
+            summary = json.loads(read_text(summary_file))
             writer.writerows(evaluate_saved(directory, summary, methods=args.methods,
                                             alpha=args.alpha, bootstrap_replicates=args.bootstrap_replicates,
                                             bootstrap_confidence=args.bootstrap_confidence, seed=args.seed))

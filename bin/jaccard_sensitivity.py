@@ -89,7 +89,11 @@ def write_sensitivity(output, summary, draws, test, matrix, query_covered, cover
                     zero_count[0]+=1
                     yield dict(kind='reference_reference',left_draw=i,right_draw=j,
                                left_id=draws[i]['reference_id'],right_id=draws[j]['reference_id'])
-        table(directory/'zero_unions.tsv.gz',('kind','left_draw','right_draw','left_id','right_id'),zero_rows())
+        if config.get('result_storage') == 'compact':
+            for _ in zero_rows():
+                pass  # Still compute exact summary counts, without writing the pair list.
+        else:
+            table(directory/'zero_unions.tsv.gz',('kind','left_draw','right_draw','left_id','right_id'),zero_rows())
         row.update(jaccard_zero_union_count=len(qzero),jaccard_null_zero_union_count=zero_count[0],
                    jaccard_zero_union_fraction=len(qzero)/len(ready) if ready else None,
                    jaccard_null_zero_union_fraction=zero_count[0]/pair_count[0] if pair_count[0] else None)
@@ -108,5 +112,6 @@ def write_sensitivity(output, summary, draws, test, matrix, query_covered, cover
         for draw_id,vector in [*query_rows,*enumerate(covered)]:
             for i,(count,width) in enumerate(zip(vector,widths)):
                 yield dict(draw_id=draw_id,bin=i,covered_bases=int(count),window_length=int(width),coverage_breadth=float(count/width))
-    table(output/'breadth.tsv.gz',('draw_id','bin','covered_bases','window_length','coverage_breadth'),bins())
+    if config.get('result_storage') != 'compact':
+        table(output/'breadth.tsv.gz',('draw_id','bin','covered_bases','window_length','coverage_breadth'),bins())
     return [{key:row.get(key) for key in EXTRA} for row in summaries]

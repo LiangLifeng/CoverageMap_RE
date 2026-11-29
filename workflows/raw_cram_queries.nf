@@ -28,7 +28,7 @@ workflow RAW_CRAM_QUERIES {
     RAW_QUERY_CHUNK(ch_chunks, ch_code)
     ch_receipts = RAW_QUERY_CHUNK.out.receipts.toSortedList()
     RAW_QUERY_CHUNK_COLLECT(RAW_QUERY_PLAN.out.roster, ch_receipts, ch_code)
-    if (params.diagnostics.toString().toBoolean()) {
+    if (params.diagnostics.toString().toBoolean() && params.result_storage != 'compact') {
         ch_nulls = ch_queries.map { meta, payload, dependencies -> meta.id }.toSortedList()
             .combine(RAW_QUERY_CHUNK_COLLECT.out.summary)
             .map { ids, summary ->

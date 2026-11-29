@@ -30,7 +30,7 @@ from bin.query_decision_methods import parse_methods, validate_options, COLUMNS 
 from bin.query_manifest import DISTRIBUTION_COLUMNS
 from bin.raw_query_outputs import legacy_outputs, unscored_outputs, read_rows
 
-VERSION = "1.3.2"
+VERSION = "1.5.0"
 SUMMARY = ("query_id", "Sample", "GCFID", "status", "error", "arm", "manifest_depth",
            "actual_query_depth", "available_count", "eligible_count", "requested_draws",
            "valid_draws", "unique_references", "duplicate_draws", "decoded_reference_files",
@@ -180,6 +180,8 @@ def plan(args):
     thresholds(args.jaccard_coverage_threshold, getattr(args, "jaccard_coverage_thresholds", None))
     mapping = fai_mapping(args.fai_map)
     config = dict(reference_draws=args.reference_draws, alpha=args.alpha, seed=args.seed,
+                  result_storage=getattr(args, "result_storage", "lossless"),
+                  input_manifest=str(Path(args.manifest).resolve()), input_index=str(Path(args.index).resolve()),
                   sampling_tolerance_bp=getattr(args, "sampling_tolerance_bp", 150),
                   insufficient_reference_policy=getattr(args, "insufficient_reference_policy", "unscored"),
                   geometry_cache_dir=str(Path(args.geometry_cache_dir).expanduser().resolve()) if getattr(args, "geometry_cache_dir", None) else None,
@@ -307,6 +309,7 @@ def plan(args):
 def calculate(spec, output, *, extractor=extract_once):
     query, config, qid = spec["query"], spec["config"], spec["query_id"]
     count = config["reference_draws"]
+    retain_full = config.get("result_storage") != "compact"
     summary = dict(query_id=qid, Sample=query.get("Sample", ""), GCFID=query.get("GCFID", ""),
                    status="ERROR", error=spec["error"], arm=spec.get("arm", ""),
                    manifest_depth=query.get("Depth", ""), requested_draws=count, valid_draws=0,
@@ -317,7 +320,8 @@ def calculate(spec, output, *, extractor=extract_once):
                    excluded_below_min_reference_depth=spec.get("reference_depth_audit", {}).get("excluded_below_min_reference_depth", 0),
                    excluded_below_query_depth=spec.get("reference_depth_audit", {}).get("excluded_below_query_depth", 0),
                    available_distinct_samples=spec.get("reference_depth_audit", {}).get("available_distinct_samples", 0))
-    dump(output / "reference_depth_audit.json", spec.get("reference_depth_audit", {}))
+    if retain_full:
+        dump(output / "reference_depth_audit.json", spec.get("reference_depth_audit", {}))
     m5_sources = {}
 
     def record_m5(source_role, source_id, path, pool=None, cache_hit=None, error=None):
@@ -338,12 +342,14 @@ def calculate(spec, output, *, extractor=extract_once):
         if error is not None:
             source["error"] = str(error)
         m5_sources[(source_role, str(path))] = source
-        with (output / "m5_audit.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(source, ensure_ascii=False, allow_nan=False) + "\n")
+        if retain_full:
+            with (output / "m5_audit.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(source, ensure_ascii=False, allow_nan=False) + "\n")
         if error is not None:
             finalize_m5_audit(output)
 
-    dump(output / "m5_audit.json", [])
+    if retain_full:
+        dump(output / "m5_audit.json", [])
     if spec["error"]:
         return summary
     check_stamps(spec)
@@ -378,8 +384,9 @@ def calculate(spec, output, *, extractor=extract_once):
                    gcf_reference_length=layout.length, windows=len(lengths),
                    requested_bin_count=config["bin_count"], nominal_window_size=config["window_size"],
                    window_policy=GCF_CONCAT, jaccard_coverage_threshold=config["jaccard_coverage_threshold"])
-    np.save(output / "query_windows.npy", vector, allow_pickle=False)
-    np.save(output / "query_covered_bases.npy", breadth, allow_pickle=False)
+    if retain_full:
+        np.save(output / "query_windows.npy", vector, allow_pickle=False)
+        np.save(output / "query_covered_bases.npy", breadth, allow_pickle=False)
     # Mate-stratified sampling is activated by the new SQL FNA/FAI catalog.
     # Old CRAM-only catalogs retain their 202e289 sampling/statistics contract.
     sampling_arms = (query_arms(query_pool, config["sampling_unit"], count)
@@ -389,14 +396,16 @@ def calculate(spec, output, *, extractor=extract_once):
     if len(sampling_arms) == 2:
         summary.update(query_read1_bases=sampling_arms[0].target_bases,
                        query_read2_bases=sampling_arms[1].target_bases)
-        np.save(output / "query_mate_covered_bases.npy",
-                np.stack([side_breadths[a.name] for a in sampling_arms]), allow_pickle=False)
-    np.save(output / "edges.npy", edges, allow_pickle=False)
-    np.save(output / "window_lengths.npy", lengths, allow_pickle=False)
-    table(output / "windows.tsv", COORDINATE_COLUMNS,
-          coordinate_rows(layout, edges, config["window_size"]))
-    dump(output / "layout.json", dict(names=layout.names, lengths=layout.lengths, md5=layout.md5,
-                                      missing_query_header_contigs=missing))
+        if retain_full:
+            np.save(output / "query_mate_covered_bases.npy",
+                    np.stack([side_breadths[a.name] for a in sampling_arms]), allow_pickle=False)
+    if retain_full:
+        np.save(output / "edges.npy", edges, allow_pickle=False)
+        np.save(output / "window_lengths.npy", lengths, allow_pickle=False)
+        table(output / "windows.tsv", COORDINATE_COLUMNS,
+              coordinate_rows(layout, edges, config["window_size"]))
+        dump(output / "layout.json", dict(names=layout.names, lengths=layout.lengths, md5=layout.md5,
+                                          missing_query_header_contigs=missing))
     del query_pool
     if target == 0:
         summary.update(status="ZERO_QUERY_DEPTH", error="No eligible aligned query bases")
@@ -450,17 +459,19 @@ def calculate(spec, output, *, extractor=extract_once):
             choices, replacements = resolve_reference_choices(spec, sampling_arms, capacity, rng)
         except InsufficientReferenceCapacity as error:
             replacements = error.events
-            dump(output/'replacement_audit.json', replacements)
-            table(output/'replacement_audit.tsv', tuple(replacements[0]) if replacements else ('draw_id','reason'), replacements)
-            dump(output/'replacement_capacity_audit.json', list(preflight.values()))
+            if retain_full:
+                dump(output/'replacement_audit.json', replacements)
+                table(output/'replacement_audit.tsv', tuple(replacements[0]) if replacements else ('draw_id','reason'), replacements)
+                dump(output/'replacement_capacity_audit.json', list(preflight.values()))
             summary.update(status='INSUFFICIENT_REFERENCE_CAPACITY', error=str(error))
             finalize_m5_audit(output)
             return summary
         summary.update(replaced_draws=sum(a != b for a,b in zip(spec['choices'], choices)),
                        replacement_attempts=len(replacements))
-    dump(output/'replacement_audit.json', replacements)
-    table(output/'replacement_audit.tsv', tuple(replacements[0]) if replacements else ('draw_id','reason'), replacements)
-    dump(output/'replacement_capacity_audit.json', list(preflight.values()))
+    if retain_full:
+        dump(output/'replacement_audit.json', replacements)
+        table(output/'replacement_audit.tsv', tuple(replacements[0]) if replacements else ('draw_id','reason'), replacements)
+        dump(output/'replacement_capacity_audit.json', list(preflight.values()))
     replacement_counts = defaultdict(int)
     for event in replacements:
         replacement_counts[event['draw_id']] += 1
@@ -595,13 +606,14 @@ def calculate(spec, output, *, extractor=extract_once):
     hard_error = any(d["status"] == "ERROR" for d in draws)
     summary.update(status="COMPLETE" if complete else "ERROR" if hard_error else "COMPLETE_WITH_GAPS",
                    error="" if complete else "Reference draws not all within tolerance or failed; inspect draw audit")
-    np.save(output / "reference_windows.npy", matrix, allow_pickle=False)
-    np.save(output / "reference_covered_bases.npy", covered, allow_pickle=False)
-    table(output / "draws.tsv", DRAWS, draws)
-    table(output / "null.tsv", ("metric", "left_draw", "value"),
-          (dict(metric=k, left_draw=i, value=v) for k, values in nulls.items() for i, v in enumerate(values)))
-    dump(output / "statistics.json", stats)
-    dump(output / "decode_audit.json", decode_records)
+    if retain_full:
+        np.save(output / "reference_windows.npy", matrix, allow_pickle=False)
+        np.save(output / "reference_covered_bases.npy", covered, allow_pickle=False)
+        table(output / "draws.tsv", DRAWS, draws)
+        table(output / "null.tsv", ("metric", "left_draw", "value"),
+              (dict(metric=k, left_draw=i, value=v) for k, values in nulls.items() for i, v in enumerate(values)))
+        dump(output / "statistics.json", stats)
+        dump(output / "decode_audit.json", decode_records)
     query_side_covered = (np.stack([side_breadths[a.name] for a in sampling_arms])
                           if len(sampling_arms) == 2 else breadth)
     legacy_outputs(output, summary, draws, query, vector, matrix, query_side_covered, covered,
@@ -634,7 +646,7 @@ def score(args):
     table(output / "summary.tsv", SUMMARY, [summary])
     if summary["status"] == "ERROR":
         audit = getattr(args, 'failure_audit_dir', None)
-        if audit is not None:
+        if audit is not None and spec["config"].get("result_storage") != "compact":
             audit = Path(audit)
             audit.mkdir(parents=True, exist_ok=True)
             for name in ('summary.json', 'summary.tsv', 'draws.tsv', 'decode_audit.json', 'statistics.json', 'replacement_audit.json', 'replacement_audit.tsv', 'replacement_capacity_audit.json', 'reference_depth_audit.json', 'm5_audit.json'):
@@ -653,26 +665,49 @@ def collect(args):
     if require_marker:
         from bin.raw_query_chunk import code_identity
         expected_code = code_identity(Path(__file__).resolve().parent)
-    rows = []
+    from bin import compact_query_results as compact
+    from bin.result_storage import artifact_path, read_text
+    compact_mode = getattr(args, 'result_storage', None) == 'compact'
+    rows, compact_tables = [], {}
+    parameters = None
     for query in roster:
         directory = Path(args.results_root) / query["query_id"]
-        summary = directory / "summary.json"
-        committed = True
-        if require_marker:
-            marker = directory / 'execution.json'
-            saved = json.loads(marker.read_text()) if marker.is_file() else {}
-            committed = (saved.get('schema') == 'raw-query-chunk-result-1'
-                         and saved.get('spec_identity') == query.get('query_spec_identity')
-                         and saved.get('code_identity') == expected_code
-                         and saved.get('stub') == getattr(args, 'chunk_stub', False))
-        if committed and require_marker and saved.get('result_storage') == 'lossless' and not (
-                directory / 'result_storage.json').is_file():
-            raise ValueError(f'Missing result storage manifest: {directory}')
-        if committed and (directory / 'result_storage.json').is_file():
-            from bin.result_storage import validate_storage
-            validate_storage(directory)
-        rows.append(json.loads(summary.read_text()) if committed and summary.is_file() else
-                    dict(query, status="ERROR", error="See Nextflow task log/work directory",
+        if (directory / compact.FILE).is_file():
+            if parameters is None:
+                import gzip
+                with gzip.open(directory.parent.parent / compact.PARAMETERS, 'rt') as handle:
+                    parameters = json.load(handle)
+            evidence = compact.load(directory, parameters=parameters)
+            saved = evidence['execution']
+            committed = not require_marker or (
+                saved.get('schema') == 'raw-query-chunk-result-1'
+                and saved.get('spec_identity') == query.get('query_spec_identity')
+                and saved.get('code_identity') == expected_code
+                and saved.get('stub') == getattr(args, 'chunk_stub', False))
+            if committed:
+                compact_tables[query['query_id']] = (evidence['methods'], evidence['sensitivity'])
+                rows.append(evidence['result'])
+                continue
+        else:
+            summary = artifact_path(directory / "summary.json")
+            committed = not compact_mode
+            if require_marker and committed:
+                marker = artifact_path(directory / 'execution.json')
+                saved = json.loads(read_text(marker)) if marker.is_file() else {}
+                committed = (saved.get('schema') == 'raw-query-chunk-result-1'
+                             and saved.get('spec_identity') == query.get('query_spec_identity')
+                             and saved.get('code_identity') == expected_code
+                             and saved.get('stub') == getattr(args, 'chunk_stub', False))
+            if committed and require_marker and saved.get('result_storage') == 'lossless' and not (
+                    artifact_path(directory / 'result_storage.json')).is_file():
+                raise ValueError(f'Missing result storage manifest: {directory}')
+            if committed and artifact_path(directory / 'result_storage.json').is_file():
+                from bin.result_storage import validate_storage
+                validate_storage(directory)
+            if committed and summary.is_file():
+                rows.append(json.loads(read_text(summary)))
+                continue
+        rows.append(dict(query, status="ERROR", error="See Nextflow task log/work directory",
                          detection_status="NOT_EVALUATED"))
     output = Path(args.output)
     output.mkdir()
@@ -682,19 +717,25 @@ def collect(args):
             row.setdefault('detection_status', 'NOT_EVALUATED')
         row.update(query_exit_code=1 if failed else 0, result_source="NO_RECEIPT" if failed else "SCORE")
     table(output / "summary.tsv", SUMMARY, rows)
-    dump(output / "summary.json", rows)
-    dump(output / "counts.json", dict(queries=len(rows), missing=sum(r["result_source"] == "NO_RECEIPT" for r in rows)))
+    if not compact_mode:
+        dump(output / "summary.json", rows)
+        dump(output / "counts.json", dict(queries=len(rows), missing=sum(r["result_source"] == "NO_RECEIPT" for r in rows)))
     method_rows, sensitivity_rows = [], []
     for row in rows:
         directory = Path(args.results_root) / row["query_id"]
-        saved = directory / "decision_methods.tsv"
+        if row["query_id"] in compact_tables:
+            saved_methods, saved_sensitivity = compact_tables[row["query_id"]]
+            method_rows.extend(saved_methods)
+            sensitivity_rows.extend(saved_sensitivity)
+            continue
+        saved = artifact_path(directory / "decision_methods.tsv")
         usable = not require_marker or row['result_source'] == 'SCORE'
         method_rows.extend(read_rows(saved) if usable and saved.is_file() else [
             dict(query_id=row["query_id"], Sample=row.get("Sample", ""), GCFID=row.get("GCFID", ""),
                  status=row["status"], method=method, method_status="missing_query_method_result",
                  jaccard_decision="NOT_EVALUATED", pearson_decision="NOT_EVALUATED",
                  detection_status="NOT_EVALUATED") for method in methods])
-        saved = directory / "sensitivity.tsv"
+        saved = artifact_path(directory / "sensitivity.tsv")
         sensitivity_rows.extend(read_rows(saved) if usable and saved.is_file() else [
             dict(row, jaccard_coverage_threshold=tau) for tau in thresholds(
                 getattr(args, "jaccard_coverage_threshold", 0),
@@ -702,18 +743,25 @@ def collect(args):
     table(output / "decision_methods.tsv", METHOD_COLUMNS, method_rows)
     table(output / "sensitivity.tsv", SUMMARY, sensitivity_rows)
     errors = [r for r in rows if r["status"] in ("TASK_FAILED", "ERROR")]
-    for name, subset in (
-            ("errors", errors),
-            ("negative", [r for r in rows if r not in errors and r["detection_status"] == "NOT_DETECTED"]),
-            ("unscored", [r for r in rows if r not in errors and r["detection_status"] == "NOT_EVALUATED"])):
-        table(output / (name + ".tsv"), SUMMARY, subset)
-    counts = {state: sum(r["detection_status"] == state and r not in errors for r in rows)
+    error_ids = {r['query_id'] for r in errors}
+    if not compact_mode:
+        for name, subset in (
+                ("errors", errors),
+                ("negative", [r for r in rows if r['query_id'] not in error_ids and r["detection_status"] == "NOT_DETECTED"]),
+                ("unscored", [r for r in rows if r['query_id'] not in error_ids and r["detection_status"] == "NOT_EVALUATED"])):
+            table(output / (name + ".tsv"), SUMMARY, subset)
+    counts = {state: sum(r["detection_status"] == state and r['query_id'] not in error_ids for r in rows)
               for state in ("DETECTED", "NOT_DETECTED", "NOT_EVALUATED")}
     dump(output / "completion.json", dict(
         queries=len(rows), receipts=len(rows)-len(errors), missing_receipts=len(errors),
         completion_status="PARTIAL_FAILURE" if errors else "COMPLETE",
         qc_status="EXECUTION_ERRORS" if errors else "HAS_UNRESOLVED" if counts["NOT_EVALUATED"] else "COMPLETE",
         ERROR=len(errors), **counts))
+    if getattr(args, "result_storage", None) in ("compact", "lossless"):
+        from bin.result_storage import gzip_file
+        for path in output.iterdir():
+            gzip_file(path, Path(str(path) + ".gz"))
+            path.unlink()
 
 
 def main():
@@ -726,6 +774,7 @@ def main():
     group = p.add_mutually_exclusive_group()
     group.add_argument("--fai-map", type=Path)
     group.add_argument("--fai-dir", type=Path)
+    p.add_argument("--result-storage", choices=("compact", "lossless"), default="lossless")
     p.add_argument("--reference-draws", type=int, default=100)
     p.add_argument("--sampling-tolerance-bp", type=int, default=150)
     p.add_argument("--geometry-cache-dir", type=Path)
@@ -757,6 +806,7 @@ def main():
     c.add_argument("--roster", type=Path, required=True)
     c.add_argument("--results-root", type=Path, required=True)
     c.add_argument("--output", type=Path, required=True)
+    c.add_argument('--result-storage', choices=('compact', 'lossless'), default='lossless')
     c.add_argument('--require-execution-marker', action='store_true')
     c.add_argument('--chunk-stub', action='store_true')
     for stage in (p, c):
