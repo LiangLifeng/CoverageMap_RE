@@ -14,12 +14,15 @@ workflow {
         error 'CPU parameters must be positive'
     if (!(params.query_chunk_size.toString() ==~ /[1-9][0-9]*/))
         error '--query_chunk_size must be a positive integer'
+    if (!(params.result_storage.toString() in ['lossless', 'legacy']))
+        error '--result_storage must be lossless or legacy'
     RAW_CRAM_QUERIES(
         channel.value(file(params.manifest, checkIfExists: true)),
         channel.value(file(params.index, checkIfExists: true)),
         channel.value(files("${projectDir}/../bin/*.py", checkIfExists: true)),
         channel.value(params.fai_map ? [file(params.fai_map, checkIfExists: true)] : []),
-        channel.value(file("${projectDir}/../bin/diagnostics/query_similarity_plot.py", checkIfExists: true))
+        channel.value([file("${projectDir}/../bin/diagnostics/query_similarity_plot.py", checkIfExists: true),
+                       file("${projectDir}/../bin/result_storage.py", checkIfExists: true)])
     )
 }
 

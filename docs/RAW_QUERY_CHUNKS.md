@@ -1,5 +1,10 @@
 # Raw-query chunks and per-query cleanup — 2026-11-28
 
+Result encoding is updated in the independent 1.4.0 branch by
+[LOSSLESS_QUERY_RESULTS.md](LOSSLESS_QUERY_RESULTS.md): arrays are lossless gzip,
+coordinates shared within the new outdir, with a legacy reader/export. The
+scientific content and lifecycle described below remain unchanged.
+
 User requirements: reduce Slurm task count by placing multiple manifest rows in
 one process, and clean each query's intermediate files immediately after that
 query, without waiting for the whole process. Scientific definitions and inputs

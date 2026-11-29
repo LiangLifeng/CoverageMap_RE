@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = '1.0.0'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bin.result_storage import compact_result, validate_storage
+
+VERSION = '1.1.0'
 SCHEMA = 'raw-query-chunk-result-1'
 
 
@@ -69,10 +72,11 @@ def preserve_failure(source, audit):
             shutil.copyfile(source / name, audit / name)
 
 
-def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir, code_hash, stub):
+def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir, code_hash, stub,
+              result_storage='lossless'):
     qid = spec['query_id']
     identity = hashlib.sha256(json.dumps(
-        [SCHEMA, code_hash, threads, stub, spec], sort_keys=True, allow_nan=False).encode()).hexdigest()
+        [SCHEMA, code_hash, threads, stub, result_storage, spec], sort_keys=True, allow_nan=False).encode()).hexdigest()
     destination, audit = results_root / qid, failure_root / qid
     if destination.exists() or destination.is_symlink():
         marker = destination / 'execution.json'
@@ -90,6 +94,9 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
         if saved['exit_code'] == 0:
             if row['status'] == 'ERROR' or not (destination / 'decision_methods.tsv').is_file():
                 raise ValueError(f'Incomplete successful result for {qid}; use a fresh outdir')
+            if saved.get('result_storage') == 'lossless' and not (destination / 'result_storage.json').is_file():
+                raise ValueError(f'Missing result storage manifest for {qid}')
+            validate_storage(destination)
             print(f'REUSED {qid}', flush=True)
             return dict(query_id=qid, exit_code=0, reused=True, result_dir=str(destination))
         preserve_failure(destination, audit)
@@ -118,11 +125,15 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
             code = code or 1
         shutil.copyfile(working / 'stdout', output / 'score.stdout.log')
         shutil.copyfile(working / 'stderr', output / 'score.stderr.log')
+        if result_storage == 'lossless':
+            compact_result(output, destination, results_root.parent / 'coordinates', spec,
+                           successful=code == 0)
         # Commit each final result to shared storage before deleting this query's scratch.
         shutil.copytree(output, destination)
         (destination / 'execution.json').write_text(json.dumps(dict(
             schema=SCHEMA, identity=identity, spec_identity=spec_identity(spec),
-            code_identity=code_hash, stub=stub, exit_code=code), sort_keys=True) + '\n')
+            code_identity=code_hash, stub=stub, exit_code=code,
+            result_storage=result_storage), sort_keys=True) + '\n')
         if code:
             preserve_failure(destination, audit)
     # This line, and therefore the next query, is reached only after cleanup succeeds.
@@ -133,6 +144,9 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
 def run(args):
     if args.threads < 1:
         raise ValueError('threads must be positive')
+    result_storage = getattr(args, 'result_storage', 'lossless')
+    if result_storage not in ('lossless', 'legacy'):
+        raise ValueError('result-storage must be lossless or legacy')
     temporary = args.temp_root.resolve(strict=True)
     if not temporary.is_dir():
         raise ValueError('temp-root must be an existing directory')
@@ -150,7 +164,7 @@ def run(args):
         for spec in specs:
             row = run_query(spec, results_root=results, failure_root=failures,
                             temp_root=temporary, threads=args.threads, code_dir=code_dir,
-                            code_hash=code_hash, stub=args.stub)
+                            code_hash=code_hash, stub=args.stub, result_storage=result_storage)
             writer.writerow(row)
             handle.flush()
             failed |= row['exit_code'] != 0
@@ -164,6 +178,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--threads', type=int, required=True)
     parser.add_argument('--stub', action='store_true')
+    parser.add_argument('--result-storage', choices=('lossless', 'legacy'), default='lossless')
     args = parser.parse_args()
     try:
         return run(args)

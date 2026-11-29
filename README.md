@@ -1,4 +1,24 @@
-> CoverageMap_RE vNext 1.3.2: see [integration status and NHB test handoff](docs/RAW_QUERY_VNEXT_HANDOFF.md). Formal NHB acceptance remains pending.
+> Independent raw-query 1.4.0 adds lossless result arrays and shared coordinates.
+> See [storage format, legacy export and validation](docs/LOSSLESS_QUERY_RESULTS.md).
+> Historical vNext handoff: [1.3.2](docs/RAW_QUERY_VNEXT_HANDOFF.md).
+
+The new chunk entry defaults to `--result_storage lossless`; use a fresh outdir/work.
+`--result_storage legacy` retains the original file encoding for comparisons.
+Small result/audit tables and all numerical values are retained. NPY files become
+`.npy.gz`; coordinates live once in `outdir/coordinates/`, with relative locators
+in each query's `result_storage.json`. Keep the complete outdir together.
+The updated diagnostic reader streams compressed arrays to owned `TMPDIR` scratch
+before memory mapping, then closes/removes them. NHB uses `/disk`.
+
+To export an independent query with the exact original NPY/TSV bytes, run:
+
+```bash
+python -B bin/result_storage.py export --query-dir /absolute/new_results/queries/q00000001 --output /absolute/new_export
+```
+
+The export directory must not exist. This command never edits the source result.
+The scoring calculations still construct the same dense arrays; compression
+changes persistent storage, not the scoring algorithm's peak memory requirement.
 
 # CoverageMap
 

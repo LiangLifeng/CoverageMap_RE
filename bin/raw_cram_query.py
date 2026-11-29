@@ -665,6 +665,12 @@ def collect(args):
                          and saved.get('spec_identity') == query.get('query_spec_identity')
                          and saved.get('code_identity') == expected_code
                          and saved.get('stub') == getattr(args, 'chunk_stub', False))
+        if committed and require_marker and saved.get('result_storage') == 'lossless' and not (
+                directory / 'result_storage.json').is_file():
+            raise ValueError(f'Missing result storage manifest: {directory}')
+        if committed and (directory / 'result_storage.json').is_file():
+            from bin.result_storage import validate_storage
+            validate_storage(directory)
         rows.append(json.loads(summary.read_text()) if committed and summary.is_file() else
                     dict(query, status="ERROR", error="See Nextflow task log/work directory",
                          detection_status="NOT_EVALUATED"))

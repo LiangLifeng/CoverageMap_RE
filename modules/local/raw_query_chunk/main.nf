@@ -16,7 +16,7 @@ process RAW_QUERY_CHUNK {
     printf '%s\\n' '${payloads.join("' '")}' > payloads.txt
     raw_query_chunk.py --payloads payloads.txt --results-root "${task.ext.result_root}" \
         --failure-root "${task.ext.failure_audit_root}" --temp-root "${params.query_tmp_dir}" \
-        --threads ${task.cpus} --receipts chunk_receipts.tsv
+        --threads ${task.cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage}
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_query_chunk.py: \$(raw_query_chunk.py --version)
@@ -29,7 +29,7 @@ process RAW_QUERY_CHUNK {
     printf '%s\\n' '${payloads.join("' '")}' > payloads.txt
     raw_query_chunk.py --payloads payloads.txt --results-root "${task.ext.result_root}" \
         --failure-root "${task.ext.failure_audit_root}" --temp-root "${params.query_tmp_dir}" \
-        --threads ${task.cpus} --receipts chunk_receipts.tsv --stub
+        --threads ${task.cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage} --stub
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_query_chunk.py: "stub"

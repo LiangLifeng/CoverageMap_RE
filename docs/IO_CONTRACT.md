@@ -1,5 +1,14 @@
 # I/O contract
 
+## 2026-11-29 Lossless raw-query results
+
+Raw-query chunk 1.4.0 defaults to lossless storage with explicit legacy comparison
+mode. Standard gzip retains the complete NPY stream; an outdir-scoped immutable
+coordinate pool deduplicates edges/lengths/windows for identical layout/GCF/window
+settings. Query-specific layout and all tables/audits remain local. Reader/export,
+identity, concurrent publication and acceptance rules:
+[LOSSLESS_QUERY_RESULTS.md](LOSSLESS_QUERY_RESULTS.md).
+
 ## 2026-11-21 Computed chunked CRAM SQL index
 
 User requests rebuilding the three-input catalog with program-calculated depth,

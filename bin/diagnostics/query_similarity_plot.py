@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 import csv
 import gzip
 import hashlib
@@ -12,9 +13,13 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from statistics import fmean, pstdev
 from tempfile import NamedTemporaryFile
 from textwrap import shorten
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from result_storage import has_array, open_array
 
 VERSION = '1.3.1'
 METRICS = {'jaccard': ('Jaccard similarity', 0.0), 'pearson': ('Pearson r', -1.0)}
@@ -183,7 +188,8 @@ def coverage_data(row, source):
     reasons = [] if query is not None else ['query coverage breadth unavailable']
     path = source[0]
     names = ('reference_covered_bases.npy', 'window_lengths.npy', 'draws.tsv.gz')
-    if path is None or not all((path.parent/name).is_file() for name in names):
+    if path is None or not (path.parent/'draws.tsv.gz').is_file() or not all(
+            has_array(path.parent, name) for name in names[:2]):
         return result, reasons + ['reference coverage breadth unavailable (saved arrays/draws missing)']
     length = number(row.get('gcf_reference_length'), 1, math.inf)
     if length is None or not length.is_integer():
@@ -194,10 +200,8 @@ def coverage_data(row, source):
     slots = [int(d['draw_id']) for d in draws]
     if len(set(slots)) != len(slots) or any(not 0 <= i < expected for i in slots):
         raise ValueError('Coverage draw slot is invalid or duplicated')
-    arrays = []
-    try:
-        for name in names[:2]:
-            arrays.append(np.load(path.parent/name, mmap_mode='r', allow_pickle=False))
+    with ExitStack() as stack:
+        arrays = [stack.enter_context(open_array(path.parent, name)) for name in names[:2]]
         covered, lengths = arrays
         if (lengths.ndim != 1 or not lengths.size or lengths.dtype.kind not in 'iu'
                 or np.any(lengths <= 0) or int(lengths.sum(dtype=np.uint64)) != int(length)
@@ -207,8 +211,8 @@ def coverage_data(row, source):
             raise ValueError('Coverage arrays differ from saved draw/window layout')
         values = []
         mate_path = path.parent/'query_mate_covered_bases.npy'
-        if mate_path.is_file():
-            mates = np.load(mate_path, allow_pickle=False)
+        if has_array(path.parent, mate_path.name):
+            mates = stack.enter_context(open_array(path.parent, mate_path.name))
             if (mates.shape != (2, lengths.size) or mates.dtype.kind not in 'iu'
                     or np.any(mates < 0) or np.any(mates > lengths)
                     or any(d.get('mate_side') not in ('read1', 'read2') for d in draws)):
@@ -228,9 +232,6 @@ def coverage_data(row, source):
                           reference_max=max(values), reference_n=len(values))
         if len(values) != expected:
             reasons.append(f'reference coverage breadth: {len(values)}/{expected} READY draws')
-    finally:
-        for array in arrays:
-            array._mmap.close()
     return result, reasons
 
 

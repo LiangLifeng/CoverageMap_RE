@@ -34,8 +34,15 @@ def test_actual_results_equal_single_query_and_cleanup(tmp_path):
     sentinel.write_text('keep')
     assert chunk.run(opts) == 0
     actual = opts.results_root / spec['query_id']
+    from bin.result_storage import open_array, export_legacy
     for path in baseline.rglob('*.npy'):
-        np.testing.assert_array_equal(np.load(path), np.load(actual / path.relative_to(baseline)))
+        with open_array(actual, path.name, scratch_dir=opts.temp_root) as array:
+            np.testing.assert_array_equal(np.load(path), array)
+    exported = tmp_path / 'exported'
+    export_legacy(actual, exported)
+    for path in baseline.rglob('*'):
+        if path.is_file():
+            assert path.read_bytes() == (exported / path.relative_to(baseline)).read_bytes()
     for name in ('decision_methods.tsv', 'sensitivity.tsv', 'summary.tsv'):
         assert (actual / name).read_text() == (baseline / name).read_text()
     assert list(opts.temp_root.iterdir()) == [sentinel]
@@ -45,6 +52,31 @@ def test_actual_results_equal_single_query_and_cleanup(tmp_path):
     assert chunk.run(opts) == 0
     assert list(csv.DictReader(opts.receipts.open(), delimiter='\t'))[0]['reused'] == 'True'
     assert sorted(Path(spec['config']['geometry_cache_dir']).glob('*')) == before
+
+
+def test_storage_mode_and_missing_manifest_never_reuse_success(tmp_path):
+    spec, _ = _fixture(tmp_path)
+    opts = options(tmp_path,[spec])
+    assert chunk.run(opts) == 0
+    opts.result_storage = 'legacy'
+    opts.receipts = tmp_path/'wrong-mode.tsv'
+    with pytest.raises(ValueError,match='identity changed'):
+        chunk.run(opts)
+    opts.result_storage = 'lossless'
+    opts.receipts = tmp_path/'missing-manifest.tsv'
+    (opts.results_root/spec['query_id']/'result_storage.json').unlink()
+    with pytest.raises(ValueError,match='Missing result storage manifest'):
+        chunk.run(opts)
+
+
+def test_collector_rejects_missing_compressed_evidence(tmp_path):
+    spec, _ = _fixture(tmp_path)
+    opts = options(tmp_path,[spec])
+    assert chunk.run(opts) == 0
+    (opts.results_root/spec['query_id']/'reference_windows.npy.gz').unlink()
+    with pytest.raises(FileNotFoundError):
+        collect(SimpleNamespace(roster=tmp_path/'plan/roster.json', results_root=opts.results_root,
+                output=tmp_path/'collected', require_execution_marker=True, chunk_stub=False))
 
 
 def test_cleanup_happens_before_next_child_and_failed_query_continues(tmp_path, monkeypatch):
