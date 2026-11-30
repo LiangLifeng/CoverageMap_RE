@@ -15,16 +15,21 @@ RAW_DRAW_COLUMNS = (*DRAW_COLUMNS, "mate_side", "sampling_status", "sampling_del
 
 
 def legacy_outputs(output, summary, draws, query, test, matrix, breadth, covered,
-                   edges, config, primary_nulls):
+                   edges, config, primary_nulls, *, prepared=None):
     """Threshold grids/methods consume frozen draws; never re-decode or re-sample."""
     canonical_draws = [{**{key: row.get(key) for key in DRAW_COLUMNS},
                         **{key: row.get(key) for key in RAW_DRAW_COLUMNS[len(DRAW_COLUMNS):]}}
                        for row in draws]
     canonical_summary = {key: summary.get(key) for key in DISTRIBUTION_COLUMNS}
     numeric_query = dict(query, query_id=summary["query_id"])
-    extra, *_ = write_sensitivity(output, canonical_summary, canonical_draws,
-                                  test, matrix, breadth, covered, edges, config,
-                                  numeric_query, primary_nulls, draw_columns=RAW_DRAW_COLUMNS)
+    if prepared is None:
+        extra, *_ = write_sensitivity(output, canonical_summary, canonical_draws,
+                                      test, matrix, breadth, covered, edges, config,
+                                      numeric_query, primary_nulls, draw_columns=RAW_DRAW_COLUMNS)
+    else:
+        from bin.jaccard_sensitivity import write_native_sensitivity
+        extra, *_ = write_native_sensitivity(output, canonical_summary, canonical_draws, config,
+                                             primary_nulls, prepared, draw_columns=RAW_DRAW_COLUMNS)
     summary.update(extra)
     null_rows = [dict(metric=key, left_draw=i, right_draw="", value=value,
                       left_reference_id=draws[i]["reference_id"],

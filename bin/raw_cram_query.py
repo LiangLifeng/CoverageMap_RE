@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import defaultdict
+from contextlib import ExitStack
 import csv
 import hashlib
 import json
@@ -29,6 +30,7 @@ from bin.jaccard_breadth import thresholds
 from bin.query_decision_methods import parse_methods, validate_options, COLUMNS as METHOD_COLUMNS
 from bin.query_manifest import DISTRIBUTION_COLUMNS
 from bin.raw_query_outputs import legacy_outputs, unscored_outputs, read_rows
+from bin.native_query_engine import NativeScorer, NativeError, admit as admit_native
 
 VERSION = "1.5.0"
 SUMMARY = ("query_id", "Sample", "GCFID", "status", "error", "arm", "manifest_depth",
@@ -196,6 +198,14 @@ def plan(args):
                   jaccard_coverage_thresholds=getattr(args, "jaccard_coverage_thresholds", None),
                   coverage_unit=getattr(args, "coverage_unit", None),
                   coverage_alignment_policy=getattr(args, "coverage_alignment_policy", "primary_only"))
+    engine = getattr(args, "query_engine", "python")
+    if engine == "rust":
+        if config["result_storage"] != "compact":
+            raise ValueError("Rust score engine currently requires compact results; use explicit python baseline for lossless")
+        config.update(query_engine="rust", **admit_native(args.native_library, args.native_blas_library,
+                      args.native_memory_mib, args.native_scratch_mib, args.threads))
+    elif engine != "python":
+        raise ValueError("Unsupported query engine")
     with Path(args.manifest).open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if (not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames)
@@ -307,9 +317,18 @@ def plan(args):
 
 
 def calculate(spec, output, *, extractor=extract_once):
+    with ExitStack() as resources:
+        return _calculate(spec, output, resources, extractor=extractor)
+
+
+def _calculate(spec, output, resources, *, extractor):
     query, config, qid = spec["query"], spec["config"], spec["query_id"]
     count = config["reference_draws"]
     retain_full = config.get("result_storage") != "compact"
+    native_mode = config.get("query_engine", "python") == "rust"
+    if native_mode and retain_full:
+        raise ValueError("Rust engine requires compact results")
+    native = None
     summary = dict(query_id=qid, Sample=query.get("Sample", ""), GCFID=query.get("GCFID", ""),
                    status="ERROR", error=spec["error"], arm=spec.get("arm", ""),
                    manifest_depth=query.get("Depth", ""), requested_draws=count, valid_draws=0,
@@ -377,10 +396,20 @@ def calculate(spec, output, *, extractor=extract_once):
     edges = edges_for(layout, GCF_CONCAT, count=config["bin_count"], size=config["window_size"])
     lengths = np.diff(edges)
     target = int(query_pool.total_bases)
-    vector = window_sums(query_pool, np.arange(len(query_pool)), edges)
-    breadth = covered_sums(query_pool, edges)
+    if native_mode:
+        capacity = (count if spec["arm"] == "low" else len(set(spec["choices"]))) + 3
+        native = resources.enter_context(NativeScorer(edges, config, capacity, Path(output).parent))
+        query_profile = native.add(query_pool, np.arange(len(query_pool)))
+        qmass, query_covered, _ = native.stats(query_profile)
+        if qmass != target:
+            raise NativeError("Query aligned mass mismatch")
+        vector = breadth = None
+    else:
+        vector = window_sums(query_pool, np.arange(len(query_pool)), edges)
+        breadth = covered_sums(query_pool, edges)
+        query_covered = int(breadth.sum())
     summary.update(actual_query_depth=target / layout.length, error="",
-                   actual_query_coverage=int(breadth.sum()) / layout.length,
+                   actual_query_coverage=query_covered / layout.length,
                    gcf_reference_length=layout.length, windows=len(lengths),
                    requested_bin_count=config["bin_count"], nominal_window_size=config["window_size"],
                    window_policy=GCF_CONCAT, jaccard_coverage_threshold=config["jaccard_coverage_threshold"])
@@ -391,8 +420,13 @@ def calculate(spec, output, *, extractor=extract_once):
     # Old CRAM-only catalogs retain their 202e289 sampling/statistics contract.
     sampling_arms = (query_arms(query_pool, config["sampling_unit"], count)
                      if strict and spec["arm"] == "low" else [])
-    side_vectors = {a.name: window_sums(query_pool, a.query_ids, edges) for a in sampling_arms}
-    side_breadths = {a.name: covered_sums(query_pool, edges, a.query_ids) for a in sampling_arms}
+    if native_mode:
+        side_profiles = {a.name: (native.add(query_pool, a.query_ids) if len(sampling_arms) == 2 else query_profile)
+                         for a in sampling_arms}
+        side_vectors = side_breadths = {}
+    else:
+        side_vectors = {a.name: window_sums(query_pool, a.query_ids, edges) for a in sampling_arms}
+        side_breadths = {a.name: covered_sums(query_pool, edges, a.query_ids) for a in sampling_arms}
     if len(sampling_arms) == 2:
         summary.update(query_read1_bases=sampling_arms[0].target_bases,
                        query_read2_bases=sampling_arms[1].target_bases)
@@ -411,8 +445,12 @@ def calculate(spec, output, *, extractor=extract_once):
         summary.update(status="ZERO_QUERY_DEPTH", error="No eligible aligned query bases")
         finalize_m5_audit(output)
         return summary
-    matrix = np.zeros((count, len(lengths)), dtype=np.int64)
-    covered = np.zeros_like(matrix)
+    if native_mode:
+        matrix = covered = None
+        draw_profiles = [None] * count
+    else:
+        matrix = np.zeros((count, len(lengths)), dtype=np.int64)
+        covered = np.zeros_like(matrix)
     references = {ref["id"]: ref for ref in spec["references"]}
     draw_arms = ([arm for arm in sampling_arms for _ in range(arm.slots)]
                  if sampling_arms else [None] * count)
@@ -512,10 +550,14 @@ def calculate(spec, output, *, extractor=extract_once):
             full = None
             if spec["arm"] == "high":
                 full_ids = np.arange(len(pool))
-                full = (window_sums(pool, full_ids, edges), covered_sums(pool, edges))
+                if native_mode:
+                    full = native.add(pool, full_ids)
+                    full_score = {}
+                else:
+                    full = (window_sums(pool, full_ids, edges), covered_sums(pool, edges))
+                    full_score = similarity(vector, full[0], covered_x=breadth, covered_y=full[1],
+                                            lengths=lengths, threshold=config["jaccard_coverage_threshold"])
                 audit["full_coverage_calculations"] = 1
-                full_score = similarity(vector, full[0], covered_x=breadth, covered_y=full[1],
-                                        lengths=lengths, threshold=config["jaccard_coverage_threshold"])
                 audit["query_similarity_calculations"] = 1
             for number in slots:
                 draw = draws[number]
@@ -536,8 +578,9 @@ def calculate(spec, output, *, extractor=extract_once):
                         if not len(ids):
                             draw.update(status="ERROR", error="No eligible reference units for requested mate-side")
                             continue
-                        comparison_vector = side_vectors[arm.name]
-                        comparison_breadth = side_breadths[arm.name]
+                        if not native_mode:
+                            comparison_vector = side_vectors[arm.name]
+                            comparison_breadth = side_breadths[arm.name]
                         draw_status = "READY" if selected.within_tolerance else "OUT_OF_TOLERANCE"
                     else:
                         ids = select_units(pool, generator, target_bases=target, depth_sampler="permutation")
@@ -545,30 +588,42 @@ def calculate(spec, output, *, extractor=extract_once):
                         draw_status = "READY"
                         draw.update(sampling_status="LEGACY", available_bases=int(pool.total_bases),
                                     tolerance_accepted=True)
-                    data, cov = window_sums(pool, ids, edges), covered_sums(pool, edges, ids)
-                    scores = similarity(comparison_vector, data, covered_x=comparison_breadth,
-                                        covered_y=cov, lengths=lengths,
-                                        threshold=config["jaccard_coverage_threshold"])
+                    if native_mode:
+                        profile = native.add(pool, ids)
+                        scores = {}
+                    else:
+                        data, cov = window_sums(pool, ids, edges), covered_sums(pool, edges, ids)
+                        scores = similarity(comparison_vector, data, covered_x=comparison_breadth,
+                                            covered_y=cov, lengths=lengths,
+                                            threshold=config["jaccard_coverage_threshold"])
                     audit["query_similarity_calculations"] += 1
                     identity = pool.source_unit_ids[ids]
                     draw["selected_ids_sha256"] = hashlib.sha256(identity.astype("<i8").tobytes()).hexdigest()
                 else:
                     ids = full_ids
-                    data, cov = full
+                    if native_mode:
+                        profile = full
+                    else:
+                        data, cov = full
                     scores = full_score
                     draw_status = "READY"
                     draw.update(sampling_status="FULL_REFERENCE", available_bases=int(pool.total_bases),
                                 tolerance_accepted=True)
-                matrix[number], covered[number] = data, cov
+                if native_mode:
+                    draw_profiles[number] = profile
+                    actual_bases = native.stats(profile)[0]
+                else:
+                    matrix[number], covered[number] = data, cov
+                    actual_bases = int(data.sum())
                 draw.update(scores, status=draw_status, selected_units=len(ids),
                             selected_reads=int(pool.unit_read_counts[ids].sum()),
                             selected_fragments=len(np.unique(pool.unit_fragment_ids[ids])),
                             selected_segments=int(pool.unit_segment_counts[ids].sum()),
                             selected_blocks=int((pool.indptr[ids+1] - pool.indptr[ids]).sum()),
-                            sampling_delta_bases=int(data.sum())-int(draw["target_bases"]),
-                            overshoot_bases=max(0, int(data.sum())-int(draw["target_bases"])) if full is None else None,
+                            sampling_delta_bases=actual_bases-int(draw["target_bases"]),
+                            overshoot_bases=max(0, actual_bases-int(draw["target_bases"])) if full is None else None,
                             target_depth=int(draw["target_bases"])/layout.length if full is None else None,
-                            actual_bases=int(data.sum()), actual_depth=int(data.sum()) / layout.length)
+                            actual_bases=actual_bases, actual_depth=actual_bases / layout.length)
             audit["status"] = ("READY" if all(draws[i]["status"] == "READY" for i in slots) else "PARTIAL")
         except (OSError, ValueError, OverflowError) as error:
             if ("reference", str(ref["CramFilePath"])) not in m5_sources:
@@ -589,8 +644,20 @@ def calculate(spec, output, *, extractor=extract_once):
                    sampling_tolerance_bp=config.get("sampling_tolerance_bp", 150),
                    unique_references=len(groups), duplicate_draws=count-len(groups))
     complete = summary["valid_draws"] == count
-    nulls = reference_row_means(matrix, config["threads"], covered=covered, lengths=lengths,
-                               threshold=config["jaccard_coverage_threshold"]) if complete else {}
+    if native_mode:
+        native.finish(complete)
+        query_profiles = [side_profiles[arm.name] if arm is not None else query_profile for arm in draw_arms]
+        for i, profile in enumerate(draw_profiles):
+            if profile is not None:
+                draws[i].update(native.pair(query_profiles[i], profile))
+        nulls = native.nulls(draw_profiles) if complete else {}
+        summary.update(native_profile_count=len(set(p for p in draw_profiles if p is not None)),
+                       native_spool_bytes=native.spool_bytes, query_engine="rust")
+        prepared = (native, draw_profiles, query_profiles, query_profile, len(sampling_arms) == 2)
+    else:
+        nulls = reference_row_means(matrix, config["threads"], covered=covered, lengths=lengths,
+                                   threshold=config["jaccard_coverage_threshold"]) if complete else {}
+        prepared = None
     # Preserve the v2 distribution mean, population SD, lower normal tail and AND decisions.
     stats = aggregate(draws, nulls, "low", count, stable_tail=True)
     for metric, result in stats.items():
@@ -615,9 +682,9 @@ def calculate(spec, output, *, extractor=extract_once):
         dump(output / "statistics.json", stats)
         dump(output / "decode_audit.json", decode_records)
     query_side_covered = (np.stack([side_breadths[a.name] for a in sampling_arms])
-                          if len(sampling_arms) == 2 else breadth)
+                          if not native_mode and len(sampling_arms) == 2 else breadth)
     legacy_outputs(output, summary, draws, query, vector, matrix, query_side_covered, covered,
-                   edges, config, nulls)
+                   edges, config, nulls, prepared=prepared)
     if summary["status"] == "COMPLETE" and summary["detection_status"] == "NOT_EVALUATED":
         summary["status"] = "COMPLETE_WITH_GAPS"
     finalize_m5_audit(output)
@@ -635,7 +702,7 @@ def score(args):
     else:
         try:
             summary = calculate(spec, output)
-        except (OSError, ValueError, OverflowError) as error:
+        except (OSError, ValueError, OverflowError, NativeError) as error:
             summary = dict(query_id=spec["query_id"], Sample=spec['query'].get('Sample', ''),
                            GCFID=spec['query'].get('GCFID', ''), status="ERROR", error=str(error),
                            detection_status='NOT_EVALUATED')
@@ -775,6 +842,11 @@ def main():
     group.add_argument("--fai-map", type=Path)
     group.add_argument("--fai-dir", type=Path)
     p.add_argument("--result-storage", choices=("compact", "lossless"), default="lossless")
+    p.add_argument("--query-engine", choices=("rust", "python"), default="python")
+    p.add_argument("--native-library", type=Path)
+    p.add_argument("--native-blas-library", type=Path)
+    p.add_argument("--native-memory-mib", type=int, default=2048)
+    p.add_argument("--native-scratch-mib", type=int, default=32768)
     p.add_argument("--reference-draws", type=int, default=100)
     p.add_argument("--sampling-tolerance-bp", type=int, default=150)
     p.add_argument("--geometry-cache-dir", type=Path)
@@ -830,7 +902,7 @@ def main():
             return score(args)
         else:
             collect(args)
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, sqlite3.Error, NativeError) as error:
         parser.exit(1, f"ERROR: {error}\n")
     return 0
 

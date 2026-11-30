@@ -56,6 +56,7 @@ pub extern "C" fn cm_error() -> *const c_char { ERROR.with(|e| e.borrow().as_ptr
 
 type Dgemm = unsafe extern "C" fn(i32,i32,i32,i32,i32,i32,f64,*const f64,i32,*const f64,i32,f64,*mut f64,i32);
 type SetThreads = unsafe extern "C" fn(i32);
+type GetConfig = unsafe extern "C" fn() -> *const c_char;
 #[link(name = "dl")]
 extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
@@ -70,13 +71,17 @@ impl Blas {
         if h.is_null() { return Err("cannot load explicit BLAS library".into()); }
         let d = unsafe { dlsym(h, b"cblas_dgemm\0".as_ptr().cast()) };
         // Require an explicit thread setter; do not silently oversubscribe Slurm.
-        let mut setter = unsafe { dlsym(h, b"openblas_set_num_threads\0".as_ptr().cast()) };
-        if setter.is_null() {
-            setter = unsafe { dlsym(h, b"MKL_Set_Num_Threads\0".as_ptr().cast()) };
-        }
-        if d.is_null() || setter.is_null() {
+        let setter = unsafe { dlsym(h, b"openblas_set_num_threads\0".as_ptr().cast()) };
+        let config = unsafe { dlsym(h, b"openblas_get_config\0".as_ptr().cast()) };
+        if d.is_null() || setter.is_null() || config.is_null() {
             unsafe { dlclose(h); }
-            return Err("BLAS must export LP64 cblas_dgemm and a supported thread setter".into());
+            return Err("BLAS must be LP64 OpenBLAS (cblas_dgemm, thread/config symbols)".into());
+        }
+        let get: GetConfig = unsafe { std::mem::transmute(config) };
+        let description = unsafe { CStr::from_ptr(get()) }.to_string_lossy();
+        if description.contains("USE64BITINT") || description.contains("INTERFACE64") {
+            unsafe { dlclose(h); }
+            return Err("ILP64 OpenBLAS is not supported by this ABI".into());
         }
         let set: SetThreads = unsafe { std::mem::transmute(setter) };
         unsafe { set(threads as i32); }
@@ -241,7 +246,7 @@ impl Engine {
             sum=sum.checked_add(value).ok_or("aligned mass overflow")?;
             sq=sq.checked_add((value as u128)*(value as u128)).ok_or("square sum overflow")?;
             max=max.max(value);
-            let b=if self.unit_windows { u64::from(value>0) } else { breadth[i] };
+            let b=if self.unit_windows { if value>0 { 1 } else { 0 } } else { breadth[i] };
             covered=covered.checked_add(b).ok_or("breadth overflow")?;
             let width=self.edges[i+1]-self.edges[i];
             if b>width { return Err("breadth exceeds window".into()); }
@@ -265,8 +270,16 @@ impl Engine {
         io(self.file.seek(SeekFrom::Start(offset)))?;
         {
             let mut writer=BufWriter::with_capacity(256*1024,&mut self.file);
-            for value in mass {
-                io(writer.write_all(&value.to_le_bytes()[..width]))?;
+            let mut buffer=Vec::with_capacity(65536*width);
+            for block in mass.chunks(65536) {
+                buffer.clear();
+                match width {
+                    1 => buffer.extend(block.iter().map(|&v| v as u8)),
+                    2 => for &v in block { buffer.extend_from_slice(&(v as u16).to_le_bytes()); },
+                    4 => for &v in block { buffer.extend_from_slice(&(v as u32).to_le_bytes()); },
+                    _ => for &v in block { buffer.extend_from_slice(&v.to_le_bytes()); },
+                }
+                io(writer.write_all(&buffer))?;
             }
             io(writer.flush())?;
         }
@@ -281,9 +294,11 @@ impl Engine {
         let offset=p.offset.checked_add(checked_mul(start,p.width)? as u64).ok_or("scratch offset overflow")?;
         io(file.seek(SeekFrom::Start(offset)))?;
         io(file.read_exact(bytes))?;
-        for (out,v) in row.iter_mut().zip(bytes.chunks_exact(p.width)) {
-            let mut b=[0u8;8]; b[..p.width].copy_from_slice(v);
-            *out=u64::from_le_bytes(b) as f64;
+        match p.width {
+            1 => for (out,&v) in row.iter_mut().zip(bytes.iter()) { *out=v as f64; },
+            2 => for (out,v) in row.iter_mut().zip(bytes.chunks_exact(2)) { *out=u16::from_le_bytes([v[0],v[1]]) as f64; },
+            4 => for (out,v) in row.iter_mut().zip(bytes.chunks_exact(4)) { *out=u32::from_le_bytes(v.try_into().unwrap()) as f64; },
+            _ => for (out,v) in row.iter_mut().zip(bytes.chunks_exact(8)) { *out=u64::from_le_bytes(v.try_into().unwrap()) as f64; },
         }
         Ok(())
     }
@@ -387,8 +402,20 @@ impl Engine {
         Ok(())
     }
 }
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="popcnt")]
+unsafe fn intersection_popcnt(a:&[u64],b:&[u64])->u64 {
+    a.iter().zip(b).map(|(x,y)|(x&y).count_ones() as u64).sum()
+}
+fn intersection(a:&[u64],b:&[u64])->u64 {
+    #[cfg(target_arch="x86_64")]
+    if std::is_x86_feature_detected!("popcnt") {
+        return unsafe { intersection_popcnt(a,b) };
+    }
+    a.iter().zip(b).map(|(x,y)|(x&y).count_ones() as u64).sum()
+}
 fn pair(a:&Profile,b:&Profile,t:usize,dot:f64,w:usize)->Score {
-    let intersection=a.bits[t].iter().zip(&b.bits[t]).map(|(x,y)|(x&y).count_ones() as u64).sum::<u64>();
+    let intersection=intersection(&a.bits[t],&b.bits[t]);
     let union=a.counts[t]+b.counts[t]-intersection;
     let n=w as u128;
     let va=n*a.sq-(a.sum as u128)*(a.sum as u128);
@@ -402,6 +429,15 @@ fn pair(a:&Profile,b:&Profile,t:usize,dot:f64,w:usize)->Score {
     Score{intersection,union,pearson}
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn cm_probe(blas:*const c_char,threads:usize)->i32 {
+    guarded(-1,||{
+        let name=path(blas)?;
+        if threads==0 || threads>i32::MAX as usize { return Err("invalid thread count".into()); }
+        if !name.is_empty() { let _probe=Blas::open(&name,threads)?; }
+        Ok(0)
+    })
+}
 #[no_mangle]
 pub unsafe extern "C" fn cm_new(edges:*const u64, ne:usize, taus:*const f64, nt:usize,
     cap:usize, memory_mib:usize, scratch_mib:usize, threads:usize, spool:*const c_char, blas:*const c_char)->*mut Engine {
