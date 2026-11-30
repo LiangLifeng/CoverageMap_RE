@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
 import csv
 import gzip
@@ -377,6 +378,8 @@ def plot_one(item):
         return dict(result, plot_status='PLOTTED_WITH_GAPS' if reasons else 'PLOTTED',
                     reason=' | '.join(reasons), plot_path=str(target.relative_to(output)), plot_sha256=sha(target),
                     null_sha256=null_sha, **{m+'_reference_n': len(panels[m]['values']) for m in METRICS})
+    except MemoryError:
+        raise
     except Exception as error:
         return dict(result, plot_status='ERROR', reason=f'{type(error).__name__}: {error}')
 
@@ -454,6 +457,10 @@ def main():
     args = parser.parse_args()
     try:
         return run(args)
+    except MemoryError:
+        parser.exit(137, 'ERROR: Memory allocation failed\n')
+    except BrokenProcessPool as error:
+        parser.exit(75, f'ERROR: Plot worker terminated abruptly: {error}\n')
     except (ValueError, OSError, KeyError, csv.Error) as error:
         parser.exit(2, f'ERROR: {error}\n')
 

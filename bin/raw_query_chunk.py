@@ -16,6 +16,7 @@ import datetime
 import socket
 import uuid
 import resource
+import errno
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bin.result_storage import compact_result, validate_storage, artifact_path, read_text
@@ -216,7 +217,7 @@ def run(args):
         raise ValueError('Batch requires one common configuration')
     batch_parameters = compact.shared_parameters(results.parent, specs[0]['config'], code_identity=code_hash,
                               threads=args.threads, stub=args.stub, result_storage=result_storage)
-    failed = False
+    exit_code = 0
     with args.receipts.open('x', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=['query_id', 'exit_code', 'reused', 'result_dir'],
                                 delimiter='\t')
@@ -228,13 +229,19 @@ def run(args):
                             batch_parameters=batch_parameters)
             writer.writerow(row)
             handle.flush()
-            failed |= row['exit_code'] != 0
+            code = row['exit_code']
+            if code in (-9, 137, -15, 143):
+                exit_code = 143 if code in (-15, 143) else 137
+            elif code == 75 and exit_code in (0,1):
+                exit_code = 75
+            elif code and not exit_code:
+                exit_code = 1
             if specs[0]['config'].get('query_engine') == 'rust' and row['exit_code'] < 0:
-                # No blind repeated attempts after a signal of unknown origin.
-                # Unstarted roster entries remain explicit missing receipts.
+                # Hand the resource signal to the scheduler's bounded retry policy.
+                # Healthy committed queries are reused on the next task attempt.
                 print('STOP_CHUNK: native scorer terminated by signal', flush=True)
                 break
-    return int(failed)
+    return exit_code
 
 
 def main():
@@ -248,9 +255,13 @@ def main():
     args = parser.parse_args()
     try:
         return run(args)
+    except MemoryError:
+        print('Memory allocation failed',file=sys.stderr)
+        return 137
     except (OSError, ValueError, KeyError) as error:
         print(str(error), file=sys.stderr)
-        return 1
+        return 75 if isinstance(error, OSError) and error.errno in (
+            errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN, errno.ECONNRESET) else 1
 
 
 if __name__ == '__main__':

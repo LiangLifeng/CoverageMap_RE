@@ -157,7 +157,7 @@ def test_child_killed_before_receipt_is_error_and_temp_is_cleaned(tmp_path, monk
     spec, _ = _fixture(tmp_path)
     opts = options(tmp_path, [spec])
     monkeypatch.setattr(chunk.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=-9))
-    assert chunk.run(opts) == 1
+    assert chunk.run(opts) == 137
     row = json.loads(read_text(opts.results_root/spec['query_id']/'summary.json'))
     assert row['status']=='ERROR' and row['detection_status']=='NOT_EVALUATED'
     assert not list(opts.temp_root.iterdir())

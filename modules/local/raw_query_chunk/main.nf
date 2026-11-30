@@ -11,14 +11,15 @@ process RAW_QUERY_CHUNK {
     path 'versions.yml', emit: versions
 
     script:
-    if (params.query_engine == 'rust' && (!task.memory || task.memory.toMega() < params.query_native_memory_mib.toInteger() + 1024))
+    def callerMemory = params.nhb_cpu_only ? (params.query_memory ? params.query_memory as nextflow.util.MemoryUnit : null) : task.memory
+    if (params.query_engine == 'rust' && (!callerMemory || callerMemory.toMega() < params.query_native_memory_mib.toInteger() + 1024))
         error 'query_memory must cover native workspace plus at least 1024 MiB caller/BLAS headroom; validate actual RSS/cgroup usage'
     """
     export PATH="\$PWD/query_code/bin:\$PATH"
     printf '%s\\n' '${payloads.join("' '")}' > payloads.txt
     raw_query_chunk.py --payloads payloads.txt --results-root "${task.ext.result_root}" \
         --failure-root "${task.ext.failure_audit_root}" --temp-root "${params.query_tmp_dir}" \
-        --threads ${task.cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage}
+        --threads ${params.query_cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage}
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_query_chunk.py: \$(raw_query_chunk.py --version)
@@ -31,7 +32,7 @@ process RAW_QUERY_CHUNK {
     printf '%s\\n' '${payloads.join("' '")}' > payloads.txt
     raw_query_chunk.py --payloads payloads.txt --results-root "${task.ext.result_root}" \
         --failure-root "${task.ext.failure_audit_root}" --temp-root "${params.query_tmp_dir}" \
-        --threads ${task.cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage} --stub
+        --threads ${params.query_cpus} --receipts chunk_receipts.tsv --result-storage ${params.result_storage} --stub
     cat <<-VERSIONS > versions.yml
     "${task.process}":
         raw_query_chunk.py: "stub"

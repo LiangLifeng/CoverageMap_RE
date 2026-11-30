@@ -5,14 +5,18 @@ include { RAW_REFERENCE_GEOMETRY } from '../workflows/raw_reference_geometry'
 workflow {
     if (!(params.run_mode in ['reference', 'update', 'query']))
         error '--run_mode must be reference, update or query'
+    if (!(params.task_max_retries.toString() ==~ /[0-9]+/) || !(params.task_retry_cpu_cap.toString() ==~ /[1-9][0-9]*/))
+        error 'task_max_retries must be nonnegative and task_retry_cpu_cap must be positive'
     if (params.run_mode in ['reference', 'update']) {
         if (!params.index || !params.reference_geometry_dir)
             error 'Reference/update mode requires --index and --reference_geometry_dir'
         def positive = [params.reference_inventory_batch_groups, params.reference_inventory_batch_records,
-                        params.reference_inventory_cpus, params.reference_build_cpus, params.reference_gather_cpus,
+                        params.reference_inventory_cpus, params.reference_build_cpus, params.reference_build_workers, params.reference_gather_cpus,
                         params.reference_shard_files, params.reference_shard_mib]
         if (positive.any { value -> !(value.toString() ==~ /[1-9][0-9]*/) })
             error 'Reference/update batch, shard and CPU parameters must be positive integers'
+        if (params.reference_build_workers.toInteger() > params.reference_build_cpus.toInteger())
+            error 'reference_build_workers must not exceed reference_build_cpus'
         def optional = [params.reference_inventory_max_forks, params.reference_build_max_forks,
                         params.reference_gather_max_forks, params.reference_queue_size]
         if (optional.any { value -> value != null && !(value.toString() ==~ /[1-9][0-9]*/) })

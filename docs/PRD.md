@@ -1,5 +1,12 @@
 # Product requirements
 
+## Batch failure recovery (2026-11-30)
+
+The controlling recovery and resource contract is
+[Batch failure policy](BATCH_FAILURE_POLICY.md). It covers all raw-query and
+reference/update stages, fixed application workers, bounded suspected-OOM retries,
+idempotent publication and explicit partial failure without changing scoring science.
+
 ## Compact retention (2026-11-29)
 
 One --result_storage compact|lossless selector, both compressed; compact is the

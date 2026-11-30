@@ -118,7 +118,7 @@ def test_compact_failure_unscored_stub_and_killed_receipts(tmp_path, monkeypatch
         opts.stub = True
     else:
         monkeypatch.setattr(chunk.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=-9))
-    assert chunk.run(opts) == (1 if state in ('error', 'killed') else 0)
+    assert chunk.run(opts) == (137 if state == 'killed' else 1 if state == 'error' else 0)
     saved = compact.load(opts.results_root / spec['query_id'])
     assert saved['result']['detection_status'] == 'NOT_EVALUATED'
     assert (saved['result']['status'] == 'ERROR') == (state in ('error', 'killed'))

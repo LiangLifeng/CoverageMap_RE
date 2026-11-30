@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plan, score and collect one-query raw-CRAM tasks from a metadata SQLite."""
 import argparse
+import errno
 import base64
 from collections import defaultdict
 from contextlib import ExitStack
@@ -749,6 +750,7 @@ def _calculate(spec, output, resources, *, extractor):
 
 
 def score(args):
+    failure_code=1
     output = Path(args.output)
     output.mkdir()
     spec = json.loads(Path(args.spec).read_text())
@@ -759,7 +761,11 @@ def score(args):
     else:
         try:
             summary = calculate(spec, output)
-        except (OSError, ValueError, OverflowError, NativeError) as error:
+        except (OSError, ValueError, OverflowError, NativeError, MemoryError) as error:
+            if isinstance(error,MemoryError):
+                failure_code=137
+            elif isinstance(error,OSError) and error.errno in (errno.EIO,errno.ESTALE,errno.ETIMEDOUT,errno.EAGAIN,errno.ECONNRESET):
+                failure_code=75
             summary = dict(query_id=spec["query_id"], Sample=spec['query'].get('Sample', ''),
                            GCFID=spec['query'].get('GCFID', ''), status="ERROR", error=str(error),
                            detection_status='NOT_EVALUATED')
@@ -778,7 +784,7 @@ def score(args):
                 if source.is_file():
                     shutil.copyfile(source, audit / name)
         print(summary.get("error", "Query failed"), file=sys.stderr)
-        return 1
+        return failure_code
     return 0
 
 
@@ -968,7 +974,11 @@ def main():
             return score(args)
         else:
             collect(args)
+    except MemoryError:
+        parser.exit(137, 'ERROR: Memory allocation failed\n')
     except (OSError, ValueError, sqlite3.Error, NativeError) as error:
+        if isinstance(error,OSError) and error.errno in (errno.EIO,errno.ESTALE,errno.ETIMEDOUT,errno.EAGAIN,errno.ECONNRESET):
+            parser.exit(75, f'ERROR: {error}\n')
         parser.exit(1, f"ERROR: {error}\n")
     return 0
 

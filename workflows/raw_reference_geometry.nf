@@ -45,4 +45,6 @@ workflow RAW_REFERENCE_GEOMETRY {
 
     emit:
     sealed = RAW_REFERENCE_SEAL.out.sealed
+    versions = RAW_REFERENCE_DISPATCH.out.versions.mix(RAW_REFERENCE_INVENTORY.out.versions,
+        RAW_REFERENCE_SOURCE_SHARD.out.versions, RAW_REFERENCE_GCF_GATHER.out.versions, RAW_REFERENCE_SEAL.out.versions)
 }

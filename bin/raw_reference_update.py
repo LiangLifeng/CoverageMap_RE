@@ -22,7 +22,9 @@ import sys
 import tempfile
 import time
 import uuid
+import errno
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 for name in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
     os.environ[name]='1'
@@ -34,6 +36,7 @@ from bin.raw_geometry_cache import geometry_key, _write_cache
 from bin.raw_cram_pool import extract_once
 
 SCHEMA='reference-update-dag-1'
+VERSION='1.1.0'
 HEX=re.compile(r'^[a-f0-9]{64}$')
 
 
@@ -346,8 +349,24 @@ def build_shard(group_path, shard_path, context_path, output, workers):
     parent=Path(context['stage'])/'shards'/gid
     parent.mkdir(parents=True,exist_ok=True)
     target=parent/f'{i:06d}'
+    if target.is_symlink():
+        raise ValueError('Existing shard must not be a symlink')
     if target.exists():
-        raise ValueError('Shard generation already exists; start a fresh update invocation')
+        info,sha=manifest_bytes(target/'manifest.json')
+        if (info['schema']!=SCHEMA or info['generation']!=context['generation']
+                or info['group_id']!=gid or info['shard']!=i
+                or set(info['records'])!=set(shard['keys'])):
+            raise ValueError('Existing shard identity mismatch')
+        for key,row in info['records'].items():
+            if row['source']!=group['source_keys'][key] or row['archive']!=key+'.npz':
+                raise ValueError('Existing shard source mismatch')
+            frozen.verify_stamp(row['source'])
+            archive_ok(target,row)
+            if frozen.digest(target/row['archive'])!=row['archive_sha256']:
+                raise ValueError('Existing shard archive content changed')
+        frozen.atomic_save(output,dict(schema=SCHEMA,generation=context['generation'],group_id=gid,
+                                      shard=i,manifest_sha256=sha))
+        return
     with tempfile.TemporaryDirectory(dir=parent,prefix='.shard-') as tmp:
         staging=Path(tmp)/'pending';staging.mkdir()
         keys=shard['keys']
@@ -360,7 +379,7 @@ def build_shard(group_path, shard_path, context_path, output, workers):
         info=dict(schema=SCHEMA,generation=context['generation'],group_id=gid,shard=i,records=records)
         frozen.save(staging/'manifest.json',info)
         os.rename(staging,target)
-    frozen.save(output,dict(schema=SCHEMA,generation=context['generation'],group_id=gid,shard=i,
+    frozen.atomic_save(output,dict(schema=SCHEMA,generation=context['generation'],group_id=gid,shard=i,
                             manifest_sha256=frozen.digest(target/'manifest.json')))
 
 
@@ -384,6 +403,11 @@ def gather(group_path, context_path, receipts, output, workers):
     root=Path(context['root']);target=root/'groups'/gid
     for label in ('fna','fai'):
         frozen.verify_stamp(spec[label])
+    if target.exists():
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            sha=validate_group(root,spec,pool)
+        frozen.atomic_save(output,receipt(context,spec['gcf'],group['raw_count'],len(spec['sources']),'built',gid,sha))
+        return
     by_key={}
     archive_paths={}
     for i,keys in enumerate(group['shards']):
@@ -421,10 +445,13 @@ def gather(group_path, context_path, receipts, output, workers):
                         raise
         # Parallel verification, not repeated at global seal.
         sha=validate_group(root,spec,pool)
-    frozen.save(output,receipt(context,spec['gcf'],group['raw_count'],len(records),'built',gid,sha))
+    frozen.atomic_save(output,receipt(context,spec['gcf'],group['raw_count'],len(records),'built',gid,sha))
     # The group is durably published; remove only this group's temporary links,
     # in its own gather task rather than a serial full-database cleanup.
-    shutil.rmtree(Path(context['stage'])/'shards'/gid)
+    try:
+        shutil.rmtree(Path(context['stage'])/'shards'/gid)
+    except OSError as error:
+        print(f'WARNING: published group retained temporary links: {error}',file=sys.stderr)
     print(json.dumps(dict(stage='gather',gcf=spec['gcf'],sources=len(records))),flush=True)
 
 
@@ -459,6 +486,11 @@ def seal(context_path, roster_path, receipts, output):
                 raise ValueError('Empty published group')
             groups[gcf]=dict(id=checked_id(row['id']),manifest_sha256=checked_id(row['manifest_sha256']),count=row['count'])
     if set(observed)!=set(expected) or not groups:
+        report=Path(context['stage'])/'failure_summary.json'
+        report.parent.mkdir(parents=True,exist_ok=True)
+        frozen.atomic_save(report,dict(schema=SCHEMA,generation=context['generation'],
+            status='INCOMPLETE',missing_gcfs=sorted(set(expected)-set(observed)),
+            ready_groups=len(groups),expected_gcfs=len(expected),**counts))
         raise ValueError('Incomplete target GCF roster or no eligible groups')
     if frozen.digest(context['index']['path'])!=context['index_sha256']:
         raise ValueError('Target SQLite content changed during update')
@@ -507,7 +539,7 @@ def seal(context_path, roster_path, receipts, output):
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-    frozen.save(output,dict(schema=SCHEMA,generation=context['generation'],
+    frozen.atomic_save(output,dict(schema=SCHEMA,generation=context['generation'],
                             bundle_sha256=frozen.digest(target),groups=len(groups),
                             raw_records=sum(expected.values()),eligible_records=eligible,**counts))
     # Only this generation's duplicated hardlinks are removed after complete seal.
@@ -525,7 +557,9 @@ def seal(context_path, roster_path, receipts, output):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--version',action='version',version=VERSION)
+    sub=p.add_subparsers(dest='cmd',required=True)
     d=sub.add_parser('dispatch')
     for name in ('index','root','output'):
         d.add_argument('--'+name,type=Path,required=True)
@@ -556,7 +590,7 @@ def main():
     s.add_argument('--context',type=Path,required=True)
     s.add_argument('--roster',type=Path,required=True)
     s.add_argument('--output',type=Path,required=True)
-    s.add_argument('--receipts',type=Path,nargs='+',required=True)
+    s.add_argument('--receipts',type=Path,nargs='*',default=[])
     a=p.parse_args()
     if a.cmd=='dispatch':
         c=frozen.contract(a.sampling_unit,a.min_mapq,a.coverage_alignment_policy,a.m5_policy,a.min_reference_depth)
@@ -572,4 +606,16 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    try:
+        main()
+    except MemoryError:
+        print('Memory allocation failed',file=sys.stderr)
+        raise SystemExit(137)
+    except BrokenProcessPool as error:
+        print(f'Decoder worker terminated abruptly: {error}',file=sys.stderr)
+        raise SystemExit(75)
+    except OSError as error:
+        if error.errno in (errno.EIO,errno.ESTALE,errno.ETIMEDOUT,errno.EAGAIN,errno.ECONNRESET):
+            print(str(error),file=sys.stderr)
+            raise SystemExit(75)
+        raise
