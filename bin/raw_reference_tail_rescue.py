@@ -64,7 +64,11 @@ def roots(original, rescue):
 def link_file(source, destination):
     """Link only an immutable, already atomically written final-name NPZ."""
     source, destination = Path(source), Path(destination)
-    if source.is_symlink() or not source.is_file():
+    if source.is_symlink():
+        raise ValueError(f'Not a regular input file: {source}')
+    if not source.exists():
+        raise FileNotFoundError(source)
+    if not source.is_file():
         raise ValueError(f'Not a regular input file: {source}')
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -98,7 +102,7 @@ def check_group(root, group, contract, spec=None):
     return info, sha
 
 
-def snapshot(path_map, rescue):
+def snapshot(path_map, original, rescue):
     """Explicit provenance map: group_id<TAB>original old task pending directory.
 
     The operator must obtain each mapping from the original Slurm/Nextflow task,
@@ -116,7 +120,8 @@ def snapshot(path_map, rescue):
         for item in reader:
             gid = gid_ok(item['group_id'])
             source = Path(item['pending_dir']).resolve(strict=True)
-            if source.name != 'pending' or not source.parent.name.startswith('.group-'):
+            if (source.name != 'pending' or not source.parent.name.startswith('.group-')
+                    or source.parent.parent != original/'groups'):
                 raise ValueError(f'Not an original group pending directory: {source}')
             dest = rescue/'snapshots'/gid
             dest.mkdir(parents=True, exist_ok=True)
@@ -154,10 +159,11 @@ def prepare(plan, original, rescue, max_files, target_mib, snapshot_map=None):
     old.atomic_save(rescue/'origin.json', dict(schema=SCHEMA, plan=str(plan), original=str(original),
                                              plan_sha256=old.digest(plan/'manifest.json')))
     if snapshot_map:
-        print(json.dumps(dict(snapshot=snapshot(snapshot_map,rescue))), flush=True)
+        print(json.dumps(dict(snapshot=snapshot(snapshot_map,original,rescue))), flush=True)
     tasks = []
     pending = []
     sealed = []
+    reused_rescue_groups = 0
     ready_sources = decoded_sources = snapshot_sources = 0
     for group in manifest['groups']:
         gid = gid_ok(group['id'])
@@ -167,7 +173,7 @@ def prepare(plan, original, rescue, max_files, target_mib, snapshot_map=None):
             sealed.append(gid)
             continue
         if (rescue/'groups'/gid/'manifest.json').is_file():
-            sealed.append(gid)
+            reused_rescue_groups += 1
             continue
         spec = expected_spec(plan, group, c)
         old.verify_stamp(spec['fna']); old.verify_stamp(spec['fai'])
@@ -221,13 +227,16 @@ def prepare(plan, original, rescue, max_files, target_mib, snapshot_map=None):
         path = rescue/'shards'/f'{sid}.json'
         old.atomic_save(path,shard)
         roster.append(str(path))
-    generation = old.identity(roster)
+    generation = old.identity(dict(roster=roster, sealed=sealed, pending=pending,
+                                   reused_rescue_groups=reused_rescue_groups,
+                                   ready=ready_sources, snapshot=snapshot_sources, decode=decoded_sources))
     taskfile = rescue/f'tasks-{generation}.txt'
     if not taskfile.exists():
         with taskfile.open('x') as handle:
             for path in roster:
                 handle.write(path+'\n')
-    result = dict(schema=SCHEMA, original_groups=len(sealed), pending_groups=len(pending),
+    result = dict(schema=SCHEMA, original_groups=len(sealed),
+                  reused_rescue_groups=reused_rescue_groups, pending_groups=len(pending),
                   ready_sources=ready_sources, snapshot_sources=snapshot_sources,
                   sources_to_decode=decoded_sources, shards=len(roster), taskfile=str(taskfile),
                   pending=pending)

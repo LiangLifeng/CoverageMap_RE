@@ -64,3 +64,39 @@ def test_missing_is_not_sealed(tmp_path):
     rescue.prepare(plan,original,target,1,256)
     assert rescue.merge(plan,original,target,tmp_path/'reference.sqlite',tmp_path/'check.json',True)==2
     assert not (original/'bundle.json').exists()
+
+
+def test_snapshot_survives_old_cleanup_without_decode(tmp_path, monkeypatch):
+    import shutil
+    from bin.coverage_core import canonical_reference, read_reference
+    from bin.raw_geometry_cache import geometry_key, _write_cache
+    from bin.raw_cram_pool import extract_once
+    _fixture(tmp_path)
+    original=tmp_path/'original';original.mkdir()
+    original,target=rescue.roots(original,tmp_path/'rescue')
+    plan=tmp_path/'reference-plan'
+    c=old.contract('read',0,'primary_only','strict',5)
+    old.plan(tmp_path/'reference.sqlite',plan,original,c)
+    spec_path,=plan.glob('group-*.json')
+    spec=json.loads(spec_path.read_text())
+    gid=old.identity(spec)
+    pending=original/'groups'/'.group-test'/'pending'
+    pending.mkdir(parents=True)
+    ref=canonical_reference(read_reference(spec['fna']['path']))
+    src=spec['sources'][0]['source']['path']
+    pol=old.policies(c)
+    key=geometry_key(src,ref,pol)
+    pool,observed,missing=extract_once(src,ref,**pol)
+    _write_cache(pending/f'{key}.npz',pool,observed,missing)
+    mapping=target/'snapshot.tsv'
+    mapping.write_text(f'group_id\tpending_dir\n{gid}\t{pending}\n')
+    result=rescue.prepare(plan,original,target,1,256,mapping)
+    assert result['snapshot_sources']==1 and result['sources_to_decode']==0
+    shutil.rmtree(pending.parent)
+    def forbidden(*a,**k):
+        pytest.fail('Snapshot source was re-decoded')
+    monkeypatch.setattr(rescue,'extract_once',forbidden)
+    shard=Path(result['taskfile']).read_text().strip()
+    assert rescue.run_shard(target,shard)=={'snapshot':1}
+    assert rescue.merge(plan,original,target,tmp_path/'reference.sqlite',tmp_path/'publish.json',True)==0
+    old.ReferenceBundle(original,tmp_path/'reference.sqlite',c)
