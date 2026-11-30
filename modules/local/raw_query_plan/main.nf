@@ -19,11 +19,11 @@ process RAW_QUERY_PLAN {
     def grid = params.jaccard_coverage_thresholds ? "--jaccard-coverage-thresholds ${params.jaccard_coverage_thresholds}" : ''
     def windows = params.bin_count != null ? "--bin-count ${params.bin_count}" : "--window-size ${params.window_size}"
     def geometryCache = new File(params.geometry_cache_dir ?: "${params.outdir}/geometry_cache").absolutePath
-    def native = params.query_engine == 'rust' ? "--query-engine rust --reference-geometry-dir '${new File(params.reference_geometry_dir).absolutePath}' --native-library '${new File(params.query_native_library).absolutePath}' --native-blas-library '${new File(params.query_blas_library).absolutePath}' --native-memory-mib ${params.query_native_memory_mib} --native-scratch-mib ${params.query_native_scratch_mib}" : '--query-engine python'
+    def engineArgs = params.query_engine == 'rust' ? "--query-engine rust --reference-geometry-dir '${new File(params.reference_geometry_dir).absolutePath}' --native-library '${new File(params.query_native_library).absolutePath}' --native-blas-library '${new File(params.query_blas_library).absolutePath}' --native-memory-mib ${params.query_native_memory_mib} --native-scratch-mib ${params.query_native_scratch_mib}" : '--query-engine python'
     """
     export PATH="\$PWD/query_code/bin:\$PATH"
     raw_cram_query.py plan --manifest "${manifest}" --index "${index}" --output plan --batch-root "${launchDir.resolve(params.outdir)}" \
-        ${native} ${fai} ${windows} --alpha ${params.alpha} --reference-draws ${params.reference_draws} \
+        ${engineArgs} ${fai} ${windows} --alpha ${params.alpha} --reference-draws ${params.reference_draws} \
         --seed ${params.seed} --depth-threshold ${params.depth_threshold} --min-reference-depth ${params.min_reference_depth} --m5-policy ${params.m5_policy} \
         --sampling-tolerance-bp ${params.sampling_tolerance_bp} \
         --insufficient-reference-policy ${params.insufficient_reference_policy} \
@@ -45,11 +45,11 @@ process RAW_QUERY_PLAN {
     def grid = params.jaccard_coverage_thresholds ? "--jaccard-coverage-thresholds ${params.jaccard_coverage_thresholds}" : ''
     def windows = params.bin_count != null ? "--bin-count ${params.bin_count}" : "--window-size ${params.window_size}"
     def geometryCache = new File(params.geometry_cache_dir ?: "${params.outdir}/geometry_cache").absolutePath
-    def native = params.query_engine == 'rust' ? "--query-engine rust --reference-geometry-dir '${new File(params.reference_geometry_dir).absolutePath}' --native-library '${new File(params.query_native_library).absolutePath}' --native-blas-library '${new File(params.query_blas_library).absolutePath}' --native-memory-mib ${params.query_native_memory_mib} --native-scratch-mib ${params.query_native_scratch_mib}" : '--query-engine python'
+    def engineArgs = params.query_engine == 'rust' ? "--query-engine rust --reference-geometry-dir '${new File(params.reference_geometry_dir).absolutePath}' --native-library '${new File(params.query_native_library).absolutePath}' --native-blas-library '${new File(params.query_blas_library).absolutePath}' --native-memory-mib ${params.query_native_memory_mib} --native-scratch-mib ${params.query_native_scratch_mib}" : '--query-engine python'
     """
     export PATH="\$PWD/query_code/bin:\$PATH"
     raw_cram_query.py plan --manifest "${manifest}" --index "${index}" --output plan --batch-stub --batch-root "${launchDir.resolve(params.outdir)}" \
-        ${native} ${fai} ${windows} --alpha ${params.alpha} --reference-draws ${params.reference_draws} \
+        ${engineArgs} ${fai} ${windows} --alpha ${params.alpha} --reference-draws ${params.reference_draws} \
         --seed ${params.seed} --depth-threshold ${params.depth_threshold} --min-reference-depth ${params.min_reference_depth} --m5-policy ${params.m5_policy} \
         --sampling-tolerance-bp ${params.sampling_tolerance_bp} \
         --insufficient-reference-policy ${params.insufficient_reference_policy} \

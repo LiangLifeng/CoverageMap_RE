@@ -232,7 +232,7 @@ def test_content_change_during_chunk_validation_is_rejected(tmp_path,alignments,
     assert row['state']=='FAILED' and 'cram content changed' in row['error'].lower()
 
 
-def test_reference_modules_pin_staged_code_and_disable_chunk_wrapper_cache():
+def test_reference_modules_pin_staged_code_and_use_nextflow_cache():
     root=Path(__file__).resolve().parents[1]
     for name in ('plan','chunk','collect','index'):
         source=(root/f'modules/local/reference_{name}/main.nf').read_text()
@@ -240,4 +240,4 @@ def test_reference_modules_pin_staged_code_and_disable_chunk_wrapper_cache():
         assert source.count('export PATH=')==2 and 'reference_code/bin:' in source
     config=(root/'conf/reference_build.config').read_text()
     block=config.split("withName: 'REFERENCE_CHUNK'",1)[1].split("withName:",1)[0]
-    assert 'cache = false' in block
+    assert 'cache =' not in block

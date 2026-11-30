@@ -96,7 +96,7 @@ env.PATH='{Path(sys.executable).parent}:'+System.getenv('PATH')
     assert not list(scratch.rglob('summary.json'))
 
 
-def test_native_index_uses_tracked_mate_audit(tmp_path):
+def test_native_index_computes_mate_audit(tmp_path):
     import sqlite3
     import pysam
     from bin.build_cram_index import build_index
@@ -115,16 +115,23 @@ def test_native_index_uses_tracked_mate_audit(tmp_path):
     assert audit(raw,inventory,1,2,1,0)['errors']==0
     config=tmp_path/'index.config'
     config.write_text("conda.enabled=false\n"+f"env.PATH='{Path(sys.executable).parent}:'+System.getenv('PATH')\n")
-    command=[NEXTFLOW,'-C',f'{ROOT}/nextflow.config,{config}','run',str(ROOT/'build_cram_index.nf'),
-             '-profile','local','-work-dir',str(tmp_path/'index_work'),
-             '--records',str(tmp_path/'build.csv'),'--fna',str(tmp_path/'fna.csv'),
-             '--fai',str(tmp_path/'fai.csv'),'--mate_audit',str(inventory),
-             '--outdir',str(tmp_path/'index_result')]
-    result=subprocess.run(command,cwd=tmp_path,text=True,capture_output=True,timeout=120,
-                          env=dict(os.environ,NXF_SYNTAX_PARSER='v2'))
-    (tmp_path/'index-console.log').write_text(result.stdout+result.stderr)
-    assert result.returncode==0,result.stdout+result.stderr
-    with sqlite3.connect(tmp_path/'index_result/cram_index/reference_cram.sqlite') as db:
-        assert db.execute('SELECT id FROM reference_records').fetchall()==[(1,)]
-        assert db.execute('SELECT id,included FROM reference_mate_audit ORDER BY id').fetchall()==[(1,1),(2,0)]
-        assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+    command = [NEXTFLOW, '-C', f'{ROOT}/nextflow.config,{config}', 'run', str(ROOT/'build_cram_index_mates.nf'),
+               '-profile', 'local', '-work-dir', str(tmp_path/'index_work'),
+               '--records', str(tmp_path/'build.csv'), '--fna', str(tmp_path/'fna.csv'),
+               '--fai', str(tmp_path/'fai.csv'), '--outdir', str(tmp_path/'index_result')]
+    env = dict(os.environ, NXF_SYNTAX_PARSER='v2')
+    rejected = subprocess.run(command + ['--mate_audit', str(inventory)], cwd=tmp_path,
+                              text=True, capture_output=True, timeout=120, env=env)
+    assert rejected.returncode != 0
+    assert 'omit --mate_audit' in rejected.stdout + rejected.stderr
+    result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True, timeout=120, env=env)
+    (tmp_path/'index-console.log').write_text(result.stdout + result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+    index = tmp_path/'index_result/cram_index'
+    with sqlite3.connect(index/'reference_cram.sqlite') as db:
+        assert db.execute('SELECT id FROM reference_records').fetchall() == [(1,)]
+        assert db.execute('SELECT id,included FROM reference_mate_audit ORDER BY id').fetchall() == [(1, 1)]
+        assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    with (index/'excluded_crams.tsv').open() as stream:
+        excluded, = list(csv.DictReader(stream, delimiter='\t'))
+    assert (excluded['OriginalCSVRow'], excluded['Reason']) == ('2', 'UNLABELLED_READS')
