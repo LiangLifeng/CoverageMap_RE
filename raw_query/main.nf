@@ -8,7 +8,7 @@ workflow {
     if (params.run_mode == 'reference') {
         if (!params.index || !params.reference_geometry_dir || !params.reference_build_memory)
             error 'Reference mode requires --index, --reference_geometry_dir and --reference_build_memory'
-        if (params.reference_build_max_forks.toInteger() < 1)
+        if (params.reference_build_max_forks != null && !(params.reference_build_max_forks.toString() ==~ /[1-9][0-9]*/))
             error '--reference_build_max_forks must be positive'
         RAW_REFERENCE_GEOMETRY(
             channel.value(file(params.index, checkIfExists: true)),
@@ -31,7 +31,7 @@ workflow {
         error '--result_storage must be compact or lossless'
     if (!(params.query_engine in ['rust', 'python']))
         error '--query_engine must be rust or python'
-    if (params.query_max_forks.toInteger() < 1)
+    if (params.query_max_forks != null && !(params.query_max_forks.toString() ==~ /[1-9][0-9]*/))
         error '--query_max_forks must be positive'
     if (params.query_engine == 'rust') {
         if (!params.reference_geometry_dir || !params.query_native_library || !params.query_blas_library || !params.query_memory)
