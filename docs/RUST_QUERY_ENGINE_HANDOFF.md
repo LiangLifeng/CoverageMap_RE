@@ -15,10 +15,10 @@ Base: 7f33119d2dfc66148aa18e2ae03c633a10ef3a3d, frozen baseline. This is a new r
 | Process | lifecycle | necessity / I/O / resource |
 |---|---|---|
 | RAW_REFERENCE_PLAN | reference | index -> unique GCF build specs; 1 CPU, inventory only |
-| RAW_REFERENCE_BUILD | reference | GCF geometry bundle; read sources and authoritative FASTA, exact alignment blocks; 1 CPU (pysam currently serial), explicit memory; groups independent; immutable per-group directory, reuse valid prior groups |
+| RAW_REFERENCE_BUILD | reference | GCF geometry bundle; read sources and authoritative FASTA, exact alignment blocks; 1 CPU (pysam currently serial); groups independent; immutable per-group directory, reuse valid prior groups |
 | RAW_REFERENCE_SEAL | reference | validate all expected group manifests and receipts, atomic bundle manifest; 1 CPU, true reference barrier |
 | RAW_QUERY_PLAN | batch admission | verify library ABI/identity, bundle/index/policy, source and archive inventory, batch parameters; 1 CPU; no reference decoding |
-| RAW_QUERY_CHUNK | sample | sequential query units within each chunk, native fused kernel, per-query local scratch, actual task.cpus, explicit memory, publish result before cleanup; default one query/chunk until throughput data |
+| RAW_QUERY_CHUNK | sample | sequential query units within each chunk, native fused kernel, per-query local scratch, actual task.cpus, publish result before cleanup; default one query/chunk until throughput data |
 | RAW_QUERY_CHUNK_COLLECT | cohort | true completion barrier, authoritative shared result identity and roster; no re-score, distinguish error receipts/missing receipts; 1 CPU (currently accumulates score-level summaries, streaming cohort collector still to validate/improve) |
 
 Reference mode accepts prior compatible sealed groups, but currently new reference index revisions need a new bundle root; incremental cross-index reuse and per-source sharding within a large GCF are future release gates. Group archives are NPZ, not yet native mmap. Sealed shared storage is trusted immutable; build records SHA256, query checks manifest identity, file stat and NPZ read validation, not a full per-query SHA256 of all archives. Full corruption audit and bundle read-only permissions must be checked before deployment. Reference archive reread per query remains; no reference CRAM decode in Rust query mode.
@@ -43,18 +43,17 @@ Use absolute paths, independent work/out dirs and explicit environment override.
     nextflow run raw_query/main.nf -profile slurm,nhb \
       -work-dir "$RUNROOT/work-reference" --run_mode reference \
       --index "$INDEX" --reference_geometry_dir "$REF_BUNDLE" \
-      --reference_build_memory '4 GB' \
       --min_reference_depth 5 --sampling_unit read --m5_policy strict \
       --coverage_conda_env "$CONDA_ENV" --outdir "$RUNROOT/reference-report"
 
-The 4 GB build example is a trial, not validated. Size build jobs by actual read geometry. Verify bundle.json and group counts, archive hashes, read-only policy; re-run reference separately and verify no source re-decode for unchanged groups.
+Size build jobs by actual read geometry. Verify bundle.json and group counts, archive hashes, and read-only policy. Re-run reference separately and verify no source re-decode for unchanged groups.
 
     nextflow run raw_query/main.nf -profile slurm,nhb \
       -work-dir "$RUNROOT/work-query-c4" --run_mode query --query_engine rust \
       --manifest "$MANIFEST" --index "$INDEX" --reference_geometry_dir "$REF_BUNDLE" \
       --query_native_library "$NATIVE" --query_blas_library "$BLAS" \
       --query_native_memory_mib 2048 --query_native_scratch_mib 32768 \
-      --query_memory '8 GB' --query_cpus 4 --query_chunk_size 1 \
+      --query_cpus 4 --query_chunk_size 1 \
       --query_tmp_dir "$SCRATCH" --result_storage compact --diagnostics false \
       --window_size 1 --reference_draws 1000 --min_samples 9 --min_reference_depth 5 \
       --depth_threshold 5 --sampling_unit read --m5_policy strict \
@@ -66,7 +65,7 @@ Match ALL science parameters and source manifests to frozen baseline, including 
 
 ## Thread / resource experiments (mandatory)
 
-The trial uses 4 CPUs/query, chunk size 1, 8 GB job memory, 2 GiB native workspace and a 32 GiB per-query scratch cap. Nextflow and the executor manage task concurrency by default. Leave both maxForks parameters unset for ordinary runs.
+The trial uses 4 CPUs/query, chunk size 1, 2 GiB native workspace and a 32 GiB per-query scratch cap. The scheduler supplies its default task memory when `--reference_build_memory` and `--query_memory` are omitted. These optional parameters request task memory where site configuration allows it. Nextflow and the executor manage task concurrency by default. Leave both maxForks parameters unset for ordinary runs.
 - Actual task.cpus -> scorer threads. BLAS gets at most task.cpus; Rust pair stage uses up to task.cpus scoped threads, stages sequential, no active nested parallelism. Python NumPy BLAS is set to 1; reference build single CPU, multiple GCF jobs independently. Sampling and profile build currently serial; profile per-stage time before parallelizing, avoid multiplying geometry/scratch buffers. OpenBLAS may keep idle worker threads resident, distinguish active runnable threads from thread count.
 - For an explicitly budgeted throughput experiment, record the total CPU budget and sweep 1, 2, 4, 8 and 16 CPUs per query. When the experiment specifies a task concurrency cap, use `--query_max_forks` for query tasks or `--reference_build_max_forks` for reference build tasks in that run. Document the cap and the memory and scratch budget alongside the measured throughput. Compare 1 vs 4 vs 16 queries/chunk only on small genomes.
 - Verify Slurm cpus-per-task, memory, time, affinity, observed runnable threads, CPUTimeRAW/TotalCPU, allocated CPU-hours, max RSS including parent and child, cgroup memory.current/peak/events (file cache included), scratch peak and shared/local I/O. Gather stage timestamps for decode, sampling/profile generation, Gram, similarity/null, evidence. Measure whole queue makespan, samples/hour, time to first scorer and p95 tail. An explicit maxForks cap applies per process per run. Site scheduling policies apply across concurrent workflows.

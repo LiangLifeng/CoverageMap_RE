@@ -6,8 +6,8 @@ workflow {
     if (!(params.run_mode in ['reference', 'query']))
         error '--run_mode must be reference or query'
     if (params.run_mode == 'reference') {
-        if (!params.index || !params.reference_geometry_dir || !params.reference_build_memory)
-            error 'Reference mode requires --index, --reference_geometry_dir and --reference_build_memory'
+        if (!params.index || !params.reference_geometry_dir)
+            error 'Reference mode requires --index and --reference_geometry_dir'
         if (params.reference_build_max_forks != null && !(params.reference_build_max_forks.toString() ==~ /[1-9][0-9]*/))
             error '--reference_build_max_forks must be positive'
         RAW_REFERENCE_GEOMETRY(
@@ -34,8 +34,8 @@ workflow {
     if (params.query_max_forks != null && !(params.query_max_forks.toString() ==~ /[1-9][0-9]*/))
         error '--query_max_forks must be positive'
     if (params.query_engine == 'rust') {
-        if (!params.reference_geometry_dir || !params.query_native_library || !params.query_blas_library || !params.query_memory)
-            error 'Rust query requires sealed --reference_geometry_dir, --query_native_library, --query_blas_library, --query_memory'
+        if (!params.reference_geometry_dir || !params.query_native_library || !params.query_blas_library)
+            error 'Rust query requires sealed --reference_geometry_dir, --query_native_library and --query_blas_library'
         if (params.result_storage != 'compact' || params.diagnostics.toString().toBoolean())
             error 'Rust query supports compact scoring only; use explicit Python lossless baseline for diagnostics'
         if (params.query_native_memory_mib.toInteger() < 1 || params.query_native_scratch_mib.toInteger() < 1)
