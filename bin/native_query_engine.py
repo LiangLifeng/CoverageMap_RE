@@ -80,7 +80,7 @@ def admit(library, blas, memory_mib, scratch_mib, threads):
     backend = identity(blas) if blas else None
     lib = _load(native['path'])
     # Load/check ABI before dispatch, not for the first time on a large query.
-    if lib.cm_probe(os.fsencode(backend['path']) if backend else b'', threads):
+    if lib.cm_probe(os.fsencode(backend['path']) if backend else b'', 1):
         raise _error(lib)
     return dict(native_library=native, native_blas=backend,
                 native_memory_mib=memory_mib, native_scratch_mib=scratch_mib,
@@ -105,10 +105,15 @@ class NativeScorer:
         self.pair_cache = {}
         self.null_cache = {}
         self.stats_cache = {}
-        self.lib = _load(config['native_library']['path'])
+        cpus = int(config['threads'])
+        if hasattr(os, 'sched_getaffinity') and len(os.sched_getaffinity(0)) < cpus:
+            raise NativeError('Requested native threads exceed process CPU affinity')
+        if os.environ.get('SLURM_CPUS_PER_TASK') and cpus > int(os.environ['SLURM_CPUS_PER_TASK']):
+            raise NativeError('Requested native threads exceed SLURM_CPUS_PER_TASK')
         for record in (config['native_library'], config.get('native_blas')):
             if record is not None:
                 check_identity(record)
+        self.lib = _load(config['native_library']['path'])
         self.temporary = tempfile.TemporaryDirectory(prefix='rust-scorer-', dir=os.environ.get('TMPDIR') or scratch_parent)
         try:
             free = shutil.disk_usage(self.temporary.name).free // MIB

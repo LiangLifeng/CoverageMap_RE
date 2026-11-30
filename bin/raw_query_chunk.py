@@ -12,6 +12,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import datetime
+import socket
+import uuid
+import resource
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bin.result_storage import compact_result, validate_storage, artifact_path, read_text
@@ -91,6 +95,10 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
             if saved['exit_code'] == 0:
                 print(f'REUSED {qid}', flush=True)
                 return dict(query_id=qid, exit_code=0, reused=True, result_dir=str(destination))
+            if spec['config'].get('query_engine') == 'rust':
+                history = audit / ('previous-' + uuid.uuid4().hex)
+                history.mkdir(parents=True)
+                shutil.copy2(destination / compact.FILE, history / compact.FILE)
             shutil.rmtree(destination)  # Only a validated owned failed compact result.
     if destination.exists():
         marker = artifact_path(destination / 'execution.json')
@@ -130,9 +138,30 @@ def run_query(spec, *, results_root, failure_root, temp_root, threads, code_dir,
         if stub:
             command.append('--stub')
         environment = dict(os.environ, TMPDIR=str(working / 'tmp'), PYTHONDONTWRITEBYTECODE='1')
+        native = runtime_spec['config'].get('query_engine') == 'rust' and not stub
         with (working / 'stdout').open('w') as stdout, (working / 'stderr').open('w') as stderr:
-            completed = subprocess.run(command, cwd=working, env=environment, stdout=stdout, stderr=stderr)
-        code = completed.returncode
+            if native:
+                attempt = audit / ('attempt-' + uuid.uuid4().hex)
+                attempt.mkdir(parents=True)
+                environment['COVERAGEMAP_STAGE_EVENTS'] = str(attempt / 'stages.jsonl')
+                with (attempt / 'events.jsonl').open('x') as events:
+                    def event(stage, **fields):
+                        events.write(json.dumps(dict(stage=stage, query_id=qid, attempt=attempt.name,
+                            time=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            job=os.getenv('SLURM_JOB_ID'), step=os.getenv('SLURM_STEP_ID'),
+                            node=socket.gethostname(), **fields), sort_keys=True)+'\n')
+                        events.flush()
+                        os.fsync(events.fileno())
+                    event('launch', parent_pid=os.getpid(), threads=threads)
+                    process = subprocess.Popen(command, cwd=working, env=environment, stdout=stdout, stderr=stderr)
+                    event('started', scorer_pid=process.pid)
+                    code = process.wait()
+                    event('exited', scorer_pid=process.pid, exit_code=code,
+                          signal=-code if code<0 else None,
+                          children_maxrss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+            else:
+                completed = subprocess.run(command, cwd=working, env=environment, stdout=stdout, stderr=stderr)
+                code = completed.returncode
         if not (output / 'summary.json').is_file():
             code = code or 1
         failure_receipt(output, spec, code)
@@ -181,6 +210,8 @@ def run(args):
         failures.mkdir(parents=True, exist_ok=True)
     code_dir = Path(__file__).resolve().parent
     code_hash = code_identity(code_dir)
+    if specs[0]['config'].get('query_engine') == 'rust' and specs[0]['config']['threads'] != args.threads:
+        raise ValueError('Actual task.cpus differs from planned native thread allocation')
     if any(item['config'] != specs[0]['config'] for item in specs):
         raise ValueError('Batch requires one common configuration')
     batch_parameters = compact.shared_parameters(results.parent, specs[0]['config'], code_identity=code_hash,
@@ -198,6 +229,11 @@ def run(args):
             writer.writerow(row)
             handle.flush()
             failed |= row['exit_code'] != 0
+            if specs[0]['config'].get('query_engine') == 'rust' and row['exit_code'] < 0:
+                # No blind repeated attempts after a signal of unknown origin.
+                # Unstarted roster entries remain explicit missing receipts.
+                print('STOP_CHUNK: native scorer terminated by signal', flush=True)
+                break
     return int(failed)
 
 

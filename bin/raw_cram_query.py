@@ -215,6 +215,12 @@ def plan(args):
         config["reference_geometry_identity"] = bundle.sha
     elif engine != "python":
         raise ValueError("Unsupported query engine")
+    if getattr(args, "batch_root", None) is not None:
+        from bin.raw_query_chunk import code_identity
+        from bin.compact_query_results import shared_parameters
+        shared_parameters(args.batch_root, config, code_identity=code_identity(Path(__file__).resolve().parent),
+                          threads=args.threads, stub=getattr(args, "batch_stub", False),
+                          result_storage=config["result_storage"])
     with Path(args.manifest).open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if (not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames)
@@ -337,6 +343,17 @@ def plan(args):
     print(f"Planned {len(records)} queries", flush=True)
 
 
+def stage_event(stage, **fields):
+    path = os.environ.get("COVERAGEMAP_STAGE_EVENTS")
+    if path:
+        import datetime
+        with open(path, "a") as handle:
+            handle.write(json.dumps(dict(stage=stage, pid=os.getpid(),
+                time=datetime.datetime.now(datetime.timezone.utc).isoformat(), **fields))+"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
 def calculate(spec, output, *, extractor=extract_once):
     with ExitStack() as resources:
         return _calculate(spec, output, resources, extractor=extractor)
@@ -417,6 +434,7 @@ def _calculate(spec, output, resources, *, extractor):
             return load_reference(ref, layout)
         return cached_extract(ref["CramFilePath"], layout, extractor, cache_dir=cache_dir, **policies)
 
+    stage_event("query_decode")
     try:
         query_pool, layout, missing, query_hit = cached_extract(
             query["CramPath"], layout, extractor, cache_dir=cache_dir, **policies)
@@ -565,6 +583,7 @@ def _calculate(spec, output, resources, *, extractor):
                           target_bases=draw_arms[number].target_bases if draw_arms[number] else target,
                           tolerance_bp=config.get("sampling_tolerance_bp", 150)))
         groups[refid].append(number)
+    stage_event("reference_sampling_and_profiles", distinct_references=len(groups))
     decode_records = []
     for refid, slots in groups.items():
         ref, pool = references[refid], None
@@ -680,7 +699,9 @@ def _calculate(spec, output, resources, *, extractor):
                    unique_references=len(groups), duplicate_draws=count-len(groups))
     complete = summary["valid_draws"] == count
     if native_mode:
+        stage_event("pearson_gram", complete=complete, spool_bytes=native.spool_bytes)
         native.finish(complete)
+        stage_event("similarity_and_null")
         query_profiles = [side_profiles[arm.name] if arm is not None else query_profile for arm in draw_arms]
         for i, profile in enumerate(draw_profiles):
             if profile is not None:
@@ -718,6 +739,7 @@ def _calculate(spec, output, resources, *, extractor):
         dump(output / "decode_audit.json", decode_records)
     query_side_covered = (np.stack([side_breadths[a.name] for a in sampling_arms])
                           if not native_mode and len(sampling_arms) == 2 else breadth)
+    stage_event("score_evidence")
     legacy_outputs(output, summary, draws, query, vector, matrix, query_side_covered, covered,
                    edges, config, nulls, prepared=prepared)
     if summary["status"] == "COMPLETE" and summary["detection_status"] == "NOT_EVALUATED":
@@ -771,6 +793,7 @@ def collect(args):
     from bin.result_storage import artifact_path, read_text
     compact_mode = getattr(args, 'result_storage', None) == 'compact'
     rows, compact_tables = [], {}
+    committed_codes = {}
     parameters = None
     for query in roster:
         directory = Path(args.results_root) / query["query_id"]
@@ -788,6 +811,7 @@ def collect(args):
                 and saved.get('stub') == getattr(args, 'chunk_stub', False))
             if committed:
                 compact_tables[query['query_id']] = (evidence['methods'], evidence['sensitivity'])
+                committed_codes[query['query_id']] = saved['exit_code']
                 rows.append(evidence['result'])
                 continue
         else:
@@ -808,6 +832,7 @@ def collect(args):
                 validate_storage(directory)
             if committed and summary.is_file():
                 rows.append(json.loads(read_text(summary)))
+                committed_codes[query['query_id']] = saved.get('exit_code', 0) if require_marker else 0
                 continue
         rows.append(dict(query, status="ERROR", error="See Nextflow task log/work directory",
                          detection_status="NOT_EVALUATED"))
@@ -817,7 +842,9 @@ def collect(args):
         failed = row["status"] in ("TASK_FAILED", "ERROR")
         if failed:
             row.setdefault('detection_status', 'NOT_EVALUATED')
-        row.update(query_exit_code=1 if failed else 0, result_source="NO_RECEIPT" if failed else "SCORE")
+        committed = row['query_id'] in committed_codes
+        row.update(query_exit_code=committed_codes.get(row['query_id'], 1),
+                   result_source=("ERROR_RECEIPT" if failed else "SCORE") if committed else "NO_RECEIPT")
     table(output / "summary.tsv", SUMMARY, rows)
     if not compact_mode:
         dump(output / "summary.json", rows)
@@ -855,7 +882,8 @@ def collect(args):
     counts = {state: sum(r["detection_status"] == state and r['query_id'] not in error_ids for r in rows)
               for state in ("DETECTED", "NOT_DETECTED", "NOT_EVALUATED")}
     dump(output / "completion.json", dict(
-        queries=len(rows), receipts=len(rows)-len(errors), missing_receipts=len(errors),
+        queries=len(rows), receipts=len(committed_codes), missing_receipts=len(rows)-len(committed_codes),
+        failed_receipts=sum(r['result_source']=='ERROR_RECEIPT' for r in rows),
         completion_status="PARTIAL_FAILURE" if errors else "COMPLETE",
         qc_status="EXECUTION_ERRORS" if errors else "HAS_UNRESOLVED" if counts["NOT_EVALUATED"] else "COMPLETE",
         ERROR=len(errors), **counts))
@@ -877,6 +905,8 @@ def main():
     group.add_argument("--fai-map", type=Path)
     group.add_argument("--fai-dir", type=Path)
     p.add_argument("--result-storage", choices=("compact", "lossless"), default="lossless")
+    p.add_argument("--batch-root", type=Path)
+    p.add_argument("--batch-stub", action="store_true")
     p.add_argument("--query-engine", choices=("rust", "python"), default="python")
     p.add_argument("--reference-geometry-dir", type=Path)
     p.add_argument("--native-library", type=Path)

@@ -73,7 +73,8 @@ impl Blas {
         // Require an explicit thread setter; do not silently oversubscribe Slurm.
         let setter = unsafe { dlsym(h, b"openblas_set_num_threads\0".as_ptr().cast()) };
         let config = unsafe { dlsym(h, b"openblas_get_config\0".as_ptr().cast()) };
-        if d.is_null() || setter.is_null() || config.is_null() {
+        let get_threads = unsafe { dlsym(h, b"openblas_get_num_threads\0".as_ptr().cast()) };
+        if d.is_null() || setter.is_null() || config.is_null() || get_threads.is_null() {
             unsafe { dlclose(h); }
             return Err("BLAS must be LP64 OpenBLAS (cblas_dgemm, thread/config symbols)".into());
         }
@@ -85,6 +86,12 @@ impl Blas {
         }
         let set: SetThreads = unsafe { std::mem::transmute(setter) };
         unsafe { set(threads as i32); }
+        let actual: unsafe extern "C" fn()->i32 = unsafe { std::mem::transmute(get_threads) };
+        let count=unsafe { actual() };
+        if count<1 || count>threads as i32 {
+            unsafe { dlclose(h); }
+            return Err("OpenBLAS active thread count exceeds task CPU contract".into());
+        }
         Ok(Self { handle: h, dgemm: unsafe { std::mem::transmute(d) } })
     }
 }
@@ -479,3 +486,63 @@ pub unsafe extern "C" fn cm_null(e:*mut Engine,ids:*const u64,n:usize,t:usize,j:
 }
 #[no_mangle]
 pub unsafe extern "C" fn cm_spool_bytes(e:*mut Engine)->u64 { e.as_ref().map(|e|e.written).unwrap_or(0) }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(edges:&[u64], cap:usize, name:&str) -> (Engine,std::path::PathBuf) {
+        let path=std::env::temp_dir().join(format!("cm-rust-{}-{}.spool",std::process::id(),name));
+        let engine=Engine::new(edges,&[0.0,0.5,1.0],cap,128,64,2,path.to_str().unwrap(),"").unwrap();
+        (engine,path)
+    }
+    #[test]
+    fn known_integer_geometry_and_pair() {
+        let (mut e,path)=fixture(&[0,1,2,3,4,5,6],4,"unit");
+        let a=e.add(&[0,2],&[4,5],&[0,1,2],&[0,1]).unwrap();
+        let b=e.add(&[1,4],&[3,6],&[0,1,2],&[0,1]).unwrap();
+        assert_eq!(e.profiles[a].sum,7);
+        assert_eq!(e.profiles[a].sq,11);
+        assert_eq!(e.profiles[a].covered,5);
+        assert_eq!(e.profiles[b].sum,4);
+        assert_eq!(e.profiles[b].covered,4);
+        e.finish(true).unwrap();
+        let s=e.score(a,b,2).unwrap();
+        assert_eq!((s.intersection,s.union),(3,6));
+        // a=[1,1,2,2,1,0], b=[0,1,1,0,1,1], cross dot=4.
+        let expected=(4.0-7.0*4.0/6.0)/(((11.0f64-49.0/6.0).sqrt()*(4.0f64-16.0/6.0).sqrt())+1e-12);
+        assert!((s.pearson-expected).abs()<1e-14);
+        let (mut j,mut r)=([0.0;3],[0.0;3]);
+        e.null(&[a as u64,b as u64,a as u64],0,&mut j,&mut r).unwrap();
+        assert_eq!(j,[0.75,0.5,0.75]);
+        let aa=e.score(a,a,0).unwrap().pearson;
+        assert!((r[0]-(aa+s.pearson)/2.0).abs()<1e-14);
+        assert!((r[1]-s.pearson).abs()<1e-14);
+        drop(e);std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn uneven_bins_and_exact_breadth() {
+        let (mut e,path)=fixture(&[0,3,5,6],3,"bins");
+        let a=e.add(&[0,2],&[4,5],&[0,1,2],&[0,1]).unwrap();
+        assert_eq!(e.profiles[a].sum,7);
+        assert_eq!(e.profiles[a].sq,25); // [4,3,0]
+        assert_eq!(e.profiles[a].covered,5);
+        assert_eq!(e.profiles[a].counts,[2,2,2]);
+        let b=e.add(&[5],&[6],&[0,1],&[0]).unwrap();
+        e.finish(true).unwrap();
+        assert_eq!(e.score(a,b,1).unwrap().intersection,0);
+        assert_eq!(e.score(a,b,1).unwrap().union,3);
+        drop(e);std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn degenerate_and_partial() {
+        let (mut e,path)=fixture(&[0,1,2],3,"constant");
+        let a=e.add(&[0],&[2],&[0,1],&[0]).unwrap();
+        let b=e.add(&[],&[],&[0],&[]).unwrap();
+        e.finish(false).unwrap();
+        let s=e.score(a,b,0).unwrap();
+        assert_eq!((s.intersection,s.union),(0,2));
+        assert!(s.pearson.is_nan());
+        drop(e);std::fs::remove_file(path).unwrap();
+    }
+}

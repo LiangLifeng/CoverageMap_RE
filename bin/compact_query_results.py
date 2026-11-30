@@ -40,7 +40,17 @@ def shared_parameters(root, config, *, code_identity, threads, stub, result_stor
             except FileExistsError:
                 pass
     if target.is_symlink() or target.read_bytes() != payload:
-        raise ValueError('Batch parameters/code changed; use a fresh outdir')
+        try:
+            with gzip.open(target, 'rt') as handle:
+                previous = json.load(handle)
+            differences = [k for k in sorted(set(previous) | set(data)) if previous.get(k) != data.get(k)]
+            if 'config' in differences:
+                old, new = previous.get('config', {}), data['config']
+                differences += ['config.'+k for k in sorted(set(old)|set(new)) if old.get(k)!=new.get(k)]
+            detail = ', '.join(differences)
+        except (OSError, ValueError, TypeError):
+            detail = 'unreadable existing batch parameters'
+        raise ValueError(f'Batch parameters/code changed; use a fresh outdir ({detail})')
     return data
 
 
