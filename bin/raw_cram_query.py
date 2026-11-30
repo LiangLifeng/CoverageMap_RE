@@ -31,6 +31,8 @@ from bin.query_decision_methods import parse_methods, validate_options, COLUMNS 
 from bin.query_manifest import DISTRIBUTION_COLUMNS
 from bin.raw_query_outputs import legacy_outputs, unscored_outputs, read_rows
 from bin.native_query_engine import NativeScorer, NativeError, admit as admit_native
+from bin.raw_reference_geometry import ReferenceBundle, contract as geometry_contract, load_reference
+from bin.coverage_core import reference_from_layout
 
 VERSION = "1.5.0"
 SUMMARY = ("query_id", "Sample", "GCFID", "status", "error", "arm", "manifest_depth",
@@ -199,11 +201,18 @@ def plan(args):
                   coverage_unit=getattr(args, "coverage_unit", None),
                   coverage_alignment_policy=getattr(args, "coverage_alignment_policy", "primary_only"))
     engine = getattr(args, "query_engine", "python")
+    bundle = None
     if engine == "rust":
         if config["result_storage"] != "compact":
             raise ValueError("Rust score engine currently requires compact results; use explicit python baseline for lossless")
         config.update(query_engine="rust", **admit_native(args.native_library, args.native_blas_library,
                       args.native_memory_mib, args.native_scratch_mib, args.threads))
+        if not args.reference_geometry_dir:
+            raise ValueError("Rust query requires a sealed --reference-geometry-dir; run reference mode first")
+        bundle = ReferenceBundle(args.reference_geometry_dir, args.index, geometry_contract(
+            config["sampling_unit"], config["min_mapq"], config["coverage_alignment_policy"],
+            config["m5_policy"], config["min_reference_depth"]))
+        config["reference_geometry_identity"] = bundle.sha
     elif engine != "python":
         raise ValueError("Unsupported query engine")
     with Path(args.manifest).open(encoding="utf-8-sig", newline="") as handle:
@@ -224,6 +233,8 @@ def plan(args):
             raise ValueError("Require coverage-raw-cram-index-1 SQLite")
         has_catalog = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_genomes'").fetchone() is not None
+        if bundle is not None and not has_catalog:
+            raise NativeError("Rust query requires authoritative SQL FASTA/FAI catalog")
         if m5_policy == "geometry_only" and not has_catalog:
             raise ValueError("geometry_only requires SQLite FNA/FAI catalog")
         for number, query in enumerate(queries, 1):
@@ -288,6 +299,16 @@ def plan(args):
                                       else [refs[i] for i in sorted(set(int(i) for i in choices))])
                 spec["choices"] = [refs[int(i)]["id"] for i in choices]
                 spec["source_rng_sha256"] = token
+                if bundle is not None:
+                    bundle.attach(spec)
+                    for ref in spec["references"]:
+                        archive = ref["geometry"]["archive"]
+                        spec["stamps"][archive] = stamp(archive)
+                        dependencies.append(archive)
+                    for lib in (config["native_library"], config.get("native_blas")):
+                        if lib is not None:
+                            spec["stamps"][lib["path"]] = stamp(lib["path"])
+                            dependencies.append(lib["path"])
                 for genome_file in (spec["fna"], spec["fai"]):
                     if genome_file:
                         spec["stamps"][genome_file] = stamp(genome_file)
@@ -376,15 +397,26 @@ def _calculate(spec, output, resources, *, extractor):
         summary.update(status=spec["unscored_status"], error=spec["unscored_reason"])
         return summary
     strict = bool(spec.get("fna"))
-    layout = canonical_reference(read_reference(spec["fna"]) if strict else read_reference_index(spec["fai"]))
-    if strict:
+    if native_mode:
+        if not strict or spec.get("reference_bundle_sha256") != config.get("reference_geometry_identity"):
+            raise NativeError("Missing or incompatible sealed geometry identity")
+        layout = reference_from_layout(spec["reference_layout"])
+    else:
+        layout = canonical_reference(read_reference(spec["fna"]) if strict else read_reference_index(spec["fai"]))
+    if strict and not native_mode:
         indexed = canonical_reference(read_reference_index(spec["fai"]))
         if (layout.names, layout.lengths) != (indexed.names, indexed.lengths):
             raise ValueError("SQL Genome FASTA/FAI contig dictionary mismatch")
     policies = dict(sampling_unit=config["sampling_unit"], min_mapq=config["min_mapq"],
                     coverage_alignment_policy=config.get("coverage_alignment_policy", "primary_only"),
                     strict_reference=strict, m5_policy=config.get("m5_policy", "strict"))
-    cache_dir = config.get("geometry_cache_dir") if strict else None
+    cache_dir = config.get("geometry_cache_dir") if strict and not native_mode else None
+
+    def reference_pool(ref):
+        if native_mode:
+            return load_reference(ref, layout)
+        return cached_extract(ref["CramFilePath"], layout, extractor, cache_dir=cache_dir, **policies)
+
     try:
         query_pool, layout, missing, query_hit = cached_extract(
             query["CramPath"], layout, extractor, cache_dir=cache_dir, **policies)
@@ -462,7 +494,7 @@ def _calculate(spec, output, resources, *, extractor):
     source_policy = config.get('insufficient_reference_policy', 'unscored')
     summary.update(insufficient_reference_policy=source_policy, replaced_draws=0, replacement_attempts=0)
     if source_policy == 'replace' and spec['arm'] == 'low':
-        if not strict or not cache_dir:
+        if not strict or (not cache_dir and not native_mode):
             raise ValueError('Replacement requires SQL FASTA catalog and shared geometry cache')
         def capacity(ref, arm):
             refid = ref['id']
@@ -476,9 +508,13 @@ def _calculate(spec, output, resources, *, extractor):
                     preflight[refid] = dict(reference_id=refid, cache_hit=None,
                                            capacity_source='sqlite', capacities=from_sql)
                     return from_sql[arm.name]
+                if native_mode:
+                    capacities = {a.name: tuple(ref["geometry"]["capacities"][a.mate_side]) for a in sampling_arms}
+                    preflight[refid] = dict(reference_id=refid, cache_hit=None,
+                                           capacity_source='sealed_geometry', capacities=capacities)
+                    return capacities[arm.name]
                 try:
-                    candidate, _, _, hit = cached_extract(
-                        ref['CramFilePath'], layout, extractor, cache_dir=cache_dir, **policies)
+                    candidate, _, _, hit = reference_pool(ref)
                 except (OSError, ValueError, OverflowError) as error:
                     record_m5("reference", refid, ref["CramFilePath"], error=error)
                     raise
@@ -539,8 +575,7 @@ def _calculate(spec, output, resources, *, extractor):
                 raise ValueError(spec["reference_errors"][str(refid)])
             if os.path.samefile(query["CramPath"], ref["CramFilePath"]):
                 raise ValueError("Reference aliases query source")
-            pool, layout, omitted, cache_hit = cached_extract(
-                ref["CramFilePath"], layout, extractor, cache_dir=cache_dir, **policies)
+            pool, layout, omitted, cache_hit = reference_pool(ref)
             record_m5("reference", refid, ref["CramFilePath"], pool, cache_hit)
             audit["decode_attempts"] = int(not cache_hit)
             summary["decoded_reference_files"] += int(not cache_hit)
@@ -843,6 +878,7 @@ def main():
     group.add_argument("--fai-dir", type=Path)
     p.add_argument("--result-storage", choices=("compact", "lossless"), default="lossless")
     p.add_argument("--query-engine", choices=("rust", "python"), default="python")
+    p.add_argument("--reference-geometry-dir", type=Path)
     p.add_argument("--native-library", type=Path)
     p.add_argument("--native-blas-library", type=Path)
     p.add_argument("--native-memory-mib", type=int, default=2048)
