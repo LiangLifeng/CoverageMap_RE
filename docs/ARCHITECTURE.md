@@ -1,5 +1,11 @@
 # Architecture
 
+## Optional high-depth matching (2026-11-30)
+
+Python selects a fixed sampled query once and reuses low reference sampling for
+high+matched; both scoring engines receive the same selected units. The default
+full path and geometry lifecycle remain intact. [Contract](HIGH_DEPTH_MATCHING.md).
+
 ## Batch failure recovery (2026-11-30)
 
 The controlling recovery and resource contract is

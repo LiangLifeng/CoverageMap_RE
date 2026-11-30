@@ -1,3 +1,5 @@
+> **High-depth matching:** keep `--high_depth_mode full` for the original comparison, or use `--high_depth_mode matched --high_target_depth 5` to sample query and references at matched depth. The target is R1+R2 combined, independent of `--depth_threshold`. See [sampling, evidence and capacity rules](docs/HIGH_DEPTH_MATCHING.md).
+
 > **Parallel reference/update:** [independent reference lifecycle and NHB guide](docs/REFERENCE_UPDATE_DAG.md). Use `--run_mode update` to add missing compatible GCFs without the original plan or `-resume`. Existing published groups are reused; the new reference DAG distributes metadata checks and source shards.
 
 > **Rust query candidate:** see [NHB development and acceptance handoff](docs/RUST_QUERY_ENGINE_HANDOFF.md). This branch defaults the raw_query Nextflow entry to Rust compact scoring with a separately sealed reference bundle. Explicit `--query_engine python` selects the frozen baseline. Candidate not production-ready.

@@ -1,5 +1,11 @@
 # I/O contract
 
+## Optional high-depth matching (2026-11-30)
+
+New --high_depth_mode full|matched defaults full; --high_target_depth is required
+and positive for matched, independent of the branch threshold. Record original
+and sampled depth plus sampling evidence. [Full contract](HIGH_DEPTH_MATCHING.md).
+
 ## Batch failure recovery (2026-11-30)
 
 The controlling recovery and resource contract is

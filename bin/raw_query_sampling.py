@@ -4,6 +4,8 @@ Each draw is a random permutation prefix; select its nearest nonempty prefix.
 Reads and fragments are never truncated or duplicated within a draw.
 """
 from dataclasses import dataclass
+import hashlib
+import math
 import numpy as np
 
 
@@ -98,3 +100,62 @@ def select_nearest_units(pool, eligible_ids, rng, target_bases, tolerance_bp):
     status = 'EXACT' if delta == 0 else 'OVERSHOOT' if delta > 0 else 'UNDERSHOOT'
     return UnitDraw(chosen, actual, int(target_bases), available, delta,
                     abs(delta) <= tolerance_bp, status)
+
+
+def high_depth_options(mode='full', target_depth=None):
+    """Validate the independent opt-in high-depth interface for plans and specs."""
+    if mode not in ('full', 'matched'):
+        raise ValueError('high_depth_mode must be full or matched')
+    if mode == 'full':
+        if target_depth is not None:
+            raise ValueError('high_target_depth is only allowed with high_depth_mode=matched')
+        return mode, None
+    if (target_depth is None or isinstance(target_depth, bool)
+            or not math.isfinite(float(target_depth)) or float(target_depth) <= 0):
+        raise ValueError('high_target_depth must be explicit, positive and finite for matched mode')
+    return mode, float(target_depth)
+
+
+def sample_high_query(pool, sampling_unit, reference_draws, target_depth,
+                      genome_length, tolerance_bp, make_rng):
+    """Sample once at combined-mate depth, preserving the original mate mass ratio.
+
+    make_rng(arm_name) returns an independent generator and its provenance token.
+    Reference draws subsequently match each arm's achieved mass. Both per-arm
+    and combined target tolerances must pass; an unsuccessful sample is QC only.
+    """
+    requested = float(target_depth) * genome_length
+    if not math.isfinite(requested) or not 1 <= round(requested) <= np.iinfo(np.int64).max:
+        raise ValueError('high_target_depth must represent at least one in-range aligned base')
+    total_target = round(requested)
+    total_original = int(pool.total_bases)
+    original_arms = query_arms(pool, sampling_unit, reference_draws)
+    arms, records, assigned = [], [], 0
+    for number, arm in enumerate(original_arms):
+        allocation = (total_target - assigned if number == len(original_arms)-1 else
+                      (total_target * arm.target_bases + total_original // 2) // total_original
+                      if total_original else 0)
+        assigned += allocation
+        generator, token = make_rng(arm.name)
+        selected = select_nearest_units(pool, arm.query_ids, generator, allocation, tolerance_bp)
+        identity = pool.source_unit_ids[selected.indices].astype('<i8')
+        records.append(dict(name=arm.name, mate_side=arm.mate_side,
+                            original_bases=arm.target_bases, target_bases=allocation,
+                            actual_bases=selected.actual_bases, delta_bases=selected.delta_bases,
+                            selected_units=len(selected.indices), available_bases=selected.available_bases,
+                            within_tolerance=selected.within_tolerance, status=selected.sampling_status,
+                            rng_sha256=token, selected_ids_sha256=hashlib.sha256(identity.tobytes()).hexdigest()))
+        arms.append(QueryArm(arm.name, arm.mate_side, selected.indices, selected.actual_bases, arm.slots))
+    indices = np.concatenate([a.query_ids for a in arms])
+    actual = sum(a.target_bases for a in arms)
+    delta = actual-total_target
+    within = all(r['within_tolerance'] for r in records) and abs(delta) <= tolerance_bp
+    audit = dict(target_depth=float(target_depth), target_bases=total_target,
+                 original_bases=total_original, original_depth=total_original/genome_length,
+                 actual_bases=actual, actual_depth=actual/genome_length,
+                 delta_bases=delta, tolerance_bp=tolerance_bp, within_tolerance=within,
+                 status=('EXACT' if delta == 0 else 'OVERSHOOT' if delta > 0 else 'UNDERSHOOT')
+                        if within else 'OUT_OF_TOLERANCE',
+                 selected_ids_sha256=hashlib.sha256(pool.source_unit_ids[indices].astype('<i8').tobytes()).hexdigest(),
+                 arms=records)
+    return indices, arms, audit

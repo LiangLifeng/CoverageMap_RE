@@ -1,5 +1,11 @@
 # CLI
 
+## High-depth comparison
+
+--high_depth_mode full|matched (default full); --high_target_depth FLOAT (required
+only for matched). Python plan uses corresponding hyphenated options. The target
+is combined R1+R2 full-FAI depth. See [HIGH_DEPTH_MATCHING.md](HIGH_DEPTH_MATCHING.md).
+
 ## Compact retention (2026-11-29)
 
 One --result_storage compact|lossless selector, both compressed; compact is the

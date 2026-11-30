@@ -1,5 +1,12 @@
 # Acceptance
 
+## Optional high-depth matching (2026-11-30)
+
+Require dense sampled-ID truth, combined/mate mass and tolerance, no upsampling,
+full/low regression, capacity failures, deterministic query/ref selection,
+Python/Rust parity, compact evidence and actual strict Nextflow forwarding/cache.
+See [HIGH_DEPTH_MATCHING.md](HIGH_DEPTH_MATCHING.md).
+
 ## Batch failure recovery (2026-11-30)
 
 The controlling recovery and resource contract is

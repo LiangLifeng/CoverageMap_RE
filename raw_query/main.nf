@@ -44,6 +44,15 @@ workflow {
         error '--result_storage must be compact or lossless'
     if (!(params.query_engine in ['rust', 'python']))
         error '--query_engine must be rust or python'
+    if (!(params.high_depth_mode in ['full', 'matched']))
+        error '--high_depth_mode must be full or matched'
+    if (params.high_depth_mode == 'matched' && params.high_target_depth == null)
+        error '--high_target_depth is required with --high_depth_mode matched'
+    if (params.high_depth_mode == 'full' && params.high_target_depth != null)
+        error '--high_target_depth is only allowed with --high_depth_mode matched'
+    if (params.high_target_depth != null && (!params.high_target_depth.toString().isDouble() ||
+        !Double.isFinite(params.high_target_depth.toString().toDouble()) || params.high_target_depth.toString().toDouble() <= 0))
+        error '--high_target_depth must be positive and finite'
     if (params.query_max_forks != null && !(params.query_max_forks.toString() ==~ /[1-9][0-9]*/))
         error '--query_max_forks must be positive'
     if (params.query_engine == 'rust') {

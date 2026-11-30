@@ -1,5 +1,11 @@
 # Product requirements
 
+## Optional high-depth matching (2026-11-30)
+
+User authorizes a high-only full/matched selector and an independent explicit
+target depth. R1+R2 combined target and proportional mate allocation are locked.
+Scope and acceptance: [HIGH_DEPTH_MATCHING.md](HIGH_DEPTH_MATCHING.md).
+
 ## Batch failure recovery (2026-11-30)
 
 The controlling recovery and resource contract is

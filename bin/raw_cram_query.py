@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 from bin.coverage_core import canonical_reference, read_reference_index, read_reference, window_sums, covered_sums, select_units
 from bin.indexed_reference_metrics import bind_metrics, capacities as indexed_capacities
-from bin.raw_query_sampling import query_arms, compatible_reference_ids, select_nearest_units
+from bin.raw_query_sampling import (query_arms, compatible_reference_ids, select_nearest_units,
+                                    high_depth_options, sample_high_query)
 from bin.raw_geometry_cache import cached_extract
 from bin.raw_reference_replacement import resolve_reference_choices, InsufficientReferenceCapacity
 from bin.gcf_windows import GCF_CONCAT, edges_for, coordinate_rows, COORDINATE_COLUMNS
@@ -35,7 +36,7 @@ from bin.native_query_engine import NativeScorer, NativeError, admit as admit_na
 from bin.raw_reference_geometry import ReferenceBundle, contract as geometry_contract, load_reference
 from bin.coverage_core import reference_from_layout
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 SUMMARY = ("query_id", "Sample", "GCFID", "status", "error", "arm", "manifest_depth",
            "actual_query_depth", "available_count", "eligible_count", "requested_draws",
            "valid_draws", "unique_references", "duplicate_draws", "decoded_reference_files",
@@ -45,7 +46,9 @@ SUMMARY = ("query_id", "Sample", "GCFID", "status", "error", "arm", "manifest_de
            "out_of_tolerance_draws", "geometry_cache_hits", "query_read1_bases", "query_read2_bases",
            "insufficient_reference_policy", "replaced_draws", "replacement_attempts",
            "min_reference_depth", "excluded_below_min_reference_depth",
-           "excluded_below_query_depth", "available_distinct_samples")
+           "excluded_below_query_depth", "available_distinct_samples",
+           "high_depth_mode", "high_target_depth", "input_query_depth", "query_target_bases",
+           "query_sampling_status", "query_sampling_delta_bases", "query_sampling_selected_ids_sha256")
 SUMMARY = tuple(dict.fromkeys((*SUMMARY, *DISTRIBUTION_COLUMNS, "query_exit_code", "result_source")))
 DRAWS = ("draw_id", "reference_id", "reference_sample", "reference_path", "status", "error",
          "rng_sha256", "selected_ids_sha256", "selected_units", "selected_reads",
@@ -173,6 +176,8 @@ def candidates(connection, query, low, min_reference_depth=5, depth_audit=None):
     return available, selected
 
 def plan(args):
+    high_mode, high_target = high_depth_options(getattr(args, 'high_depth_mode', 'full'),
+                                              getattr(args, 'high_target_depth', None))
     min_reference_depth = float(getattr(args, "min_reference_depth", 5))
     if not math.isfinite(min_reference_depth) or min_reference_depth < 0:
         raise ValueError("min_reference_depth must be finite and nonnegative")
@@ -191,6 +196,7 @@ def plan(args):
                   insufficient_reference_policy=getattr(args, "insufficient_reference_policy", "unscored"),
                   geometry_cache_dir=str(Path(args.geometry_cache_dir).expanduser().resolve()) if getattr(args, "geometry_cache_dir", None) else None,
                   depth_threshold=args.depth_threshold, min_reference_depth=min_reference_depth,
+                  high_depth_mode=high_mode, high_target_depth=high_target,
                   m5_policy=m5_policy, bin_count=args.bin_count,
                   window_size=args.window_size, sampling_unit=args.sampling_unit,
                   min_mapq=args.min_mapq, jaccard_coverage_threshold=args.jaccard_coverage_threshold,
@@ -302,7 +308,7 @@ def plan(args):
                 spec["fai"] = str(Path(fai).absolute())
                 generator, token = rng(args.seed, query["GCFID"], query["Sample"], qid, "reference-samples")
                 choices = generator.integers(0, len(refs), size=args.reference_draws)
-                spec["references"] = (refs if low and config["insufficient_reference_policy"] == "replace"
+                spec["references"] = (refs if (low or high_mode == 'matched') and config["insufficient_reference_policy"] == "replace"
                                       else [refs[i] for i in sorted(set(int(i) for i in choices))])
                 spec["choices"] = [refs[int(i)]["id"] for i in choices]
                 spec["source_rng_sha256"] = token
@@ -362,6 +368,10 @@ def calculate(spec, output, *, extractor=extract_once):
 
 def _calculate(spec, output, resources, *, extractor):
     query, config, qid = spec["query"], spec["config"], spec["query_id"]
+    high_mode, high_target = high_depth_options(config.get('high_depth_mode', 'full'),
+                                              config.get('high_target_depth'))
+    matched = spec.get('arm') == 'high' and high_mode == 'matched'
+    sampled_references = spec.get('arm') == 'low' or matched
     count = config["reference_draws"]
     retain_full = config.get("result_storage") != "compact"
     native_mode = config.get("query_engine", "python") == "rust"
@@ -371,6 +381,7 @@ def _calculate(spec, output, resources, *, extractor):
     summary = dict(query_id=qid, Sample=query.get("Sample", ""), GCFID=query.get("GCFID", ""),
                    status="ERROR", error=spec["error"], arm=spec.get("arm", ""),
                    manifest_depth=query.get("Depth", ""), requested_draws=count, valid_draws=0,
+                   high_depth_mode=high_mode, high_target_depth=high_target,
                    manifest_coverage=query.get("Coverage", ""),
                    decoded_reference_files=0, alpha=config["alpha"], detection_status="NOT_EVALUATED",
                    available_count=spec.get("available_count", 0), eligible_count=spec.get("eligible_count", 0),
@@ -447,17 +458,37 @@ def _calculate(spec, output, resources, *, extractor):
     edges = edges_for(layout, GCF_CONCAT, count=config["bin_count"], size=config["window_size"])
     lengths = np.diff(edges)
     target = int(query_pool.total_bases)
+    query_ids = np.arange(len(query_pool))
+    summary['input_query_depth'] = target / layout.length
+    sampling_arms = []
+    if matched:
+        stage_event('query_depth_sampling', target_depth=high_target)
+        query_ids, sampling_arms, query_sampling = sample_high_query(
+            query_pool, config['sampling_unit'], count, high_target, layout.length,
+            config.get('sampling_tolerance_bp', 150),
+            lambda name: rng(config['seed'], qid, query['Sample'], query['GCFID'], 'high-query-units', name))
+        target = query_sampling['actual_bases']
+        summary.update(query_sampling=query_sampling, query_target_bases=query_sampling['target_bases'],
+                       query_sampling_status=query_sampling['status'],
+                       query_sampling_delta_bases=query_sampling['delta_bases'],
+                       query_sampling_selected_ids_sha256=query_sampling['selected_ids_sha256'])
+        if not query_sampling['within_tolerance']:
+            summary.update(status='INSUFFICIENT_QUERY_DEPTH', detection_status='NOT_EVALUATED',
+                           actual_query_depth=target / layout.length,
+                           error='Query cannot meet the combined/mate high_target_depth within sampling tolerance')
+            finalize_m5_audit(output)
+            return summary
     if native_mode:
-        capacity = (count if spec["arm"] == "low" else len(set(spec["choices"]))) + 3
+        capacity = (count if sampled_references else len(set(spec["choices"]))) + 3
         native = resources.enter_context(NativeScorer(edges, config, capacity, Path(output).parent))
-        query_profile = native.add(query_pool, np.arange(len(query_pool)))
+        query_profile = native.add(query_pool, query_ids)
         qmass, query_covered, _ = native.stats(query_profile)
         if qmass != target:
             raise NativeError("Query aligned mass mismatch")
         vector = breadth = None
     else:
-        vector = window_sums(query_pool, np.arange(len(query_pool)), edges)
-        breadth = covered_sums(query_pool, edges)
+        vector = window_sums(query_pool, query_ids, edges)
+        breadth = covered_sums(query_pool, edges, query_ids)
         query_covered = int(breadth.sum())
     summary.update(actual_query_depth=target / layout.length, error="",
                    actual_query_coverage=query_covered / layout.length,
@@ -469,8 +500,9 @@ def _calculate(spec, output, resources, *, extractor):
         np.save(output / "query_covered_bases.npy", breadth, allow_pickle=False)
     # Mate-stratified sampling is activated by the new SQL FNA/FAI catalog.
     # Old CRAM-only catalogs retain their 202e289 sampling/statistics contract.
-    sampling_arms = (query_arms(query_pool, config["sampling_unit"], count)
-                     if strict and spec["arm"] == "low" else [])
+    if not matched:
+        sampling_arms = (query_arms(query_pool, config["sampling_unit"], count)
+                         if strict and spec["arm"] == "low" else [])
     if native_mode:
         side_profiles = {a.name: (native.add(query_pool, a.query_ids) if len(sampling_arms) == 2 else query_profile)
                          for a in sampling_arms}
@@ -512,7 +544,7 @@ def _calculate(spec, output, resources, *, extractor):
     preflight = {}
     source_policy = config.get('insufficient_reference_policy', 'unscored')
     summary.update(insufficient_reference_policy=source_policy, replaced_draws=0, replacement_attempts=0)
-    if source_policy == 'replace' and spec['arm'] == 'low':
+    if source_policy == 'replace' and sampled_references:
         if not strict or (not cache_dir and not native_mode):
             raise ValueError('Replacement requires SQL FASTA catalog and shared geometry cache')
         def capacity(ref, arm):
@@ -603,7 +635,7 @@ def _calculate(spec, output, resources, *, extractor):
             audit.update(units=len(pool), actual_bases=int(pool.total_bases),
                          geometry_cache_hit=cache_hit, missing_header_contigs=omitted)
             full = None
-            if spec["arm"] == "high":
+            if not sampled_references:
                 full_ids = np.arange(len(pool))
                 if native_mode:
                     full = native.add(pool, full_ids)
@@ -926,6 +958,10 @@ def main():
     p.add_argument("--alpha", type=float, required=True)
     p.add_argument("--seed", type=int, default=401)
     p.add_argument("--depth-threshold", type=float, default=5)
+    p.add_argument("--high-depth-mode", choices=('full', 'matched'), default='full',
+                   help='High queries: full comparison (default) or matched query/reference sampling')
+    p.add_argument("--high-target-depth", type=float,
+                   help='Explicit combined R1+R2 depth for high matched mode; independent of depth-threshold')
     p.add_argument("--min-reference-depth", type=float, default=5)
     p.add_argument("--m5-policy", choices=("strict", "geometry_only"), default="strict")
     group = p.add_mutually_exclusive_group(required=True)
