@@ -7,6 +7,8 @@ workflow {
         error '--run_mode must be reference, update or query'
     if (!(params.task_max_retries.toString() ==~ /[0-9]+/) || !(params.task_retry_cpu_cap.toString() ==~ /[1-9][0-9]*/))
         error 'task_max_retries must be nonnegative and task_retry_cpu_cap must be positive'
+    if (!(params.nhb_retry_exclusive.toString().toLowerCase() in ['true', 'false']))
+        error 'nhb_retry_exclusive must be true or false'
     if (params.run_mode in ['reference', 'update']) {
         if (!params.index || !params.reference_geometry_dir)
             error 'Reference/update mode requires --index and --reference_geometry_dir'

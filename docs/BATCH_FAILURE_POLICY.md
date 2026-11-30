@@ -11,8 +11,11 @@ stages, query planning, chunk execution, collection and diagnostics.
   workers, query threads and plot workers stay fixed across attempts. Source
   workers are separately configurable and default1. Native workspace and scientific
   batch identity never change merely because the reservation increases.
-- NHB uses no memory requests. Every retried raw task requests node exclusivity,
-  waiting for Slurm allocation rather than cancelling/preempting other jobs.
+- NHB uses no memory requests. Default retries increase CPU reservations in the
+  normal cpu/tai queues, reducing this workflow's possible colocated task density.
+  CPU reservations are not a hard RAM limit. Optional
+  `--nhb_retry_exclusive true` requests node exclusivity on retries; it can wait
+  substantially longer for a whole node. Neither mode cancels/preempts other jobs.
   Shared filesystem I/O and an intrinsically oversized task remain limitations.
   For Rust queries, query_memory is still an explicit caller budget checked against
   the native workspace/headroom; NHB does not pass that budget to Slurm as --mem.
@@ -30,6 +33,7 @@ stages, query planning, chunk execution, collection and diagnostics.
 Acceptance: signal-first success, exhausted retries with healthy work finishing,
 fixed workers despite CPU growth, reference publication-before-receipt replay,
 query child signal propagation and healthy query reuse, no incomplete seal,
-strict-v2 real/stub DAG and actual NHB Slurm CPU/exclusive/no-memory wrappers.
+strict-v2 real/stub DAG and actual NHB Slurm CPU/no-memory wrappers; optional
+exclusive submission is inspected separately without promising its start time.
 No live production process or prior release is modified by deploying this candidate.
 
