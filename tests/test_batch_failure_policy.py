@@ -1,5 +1,6 @@
 """Recovery contract: retries never change scientific identities or kill healthy branches."""
 import csv
+import base64
 import errno
 import json
 import os
@@ -176,14 +177,21 @@ def test_real_dag_resource_retry_preserves_other_gcfs(tmp_path,exhaust):
     add_group(tmp_path,count=3)
     add_group(tmp_path,gcf='GCF_3.1',count=1)
     config=tmp_path/'fault.config'
-    # Fail before computation when exhausted; otherwise after publication to
-    # exercise recovery of a published shard without decoding it again.
-    directive='beforeScript' if exhaust else 'afterScript'
-    attempt='' if exhaust else " && [ '${task.attempt}' = 1 ]"
+    # beforeScript runs before input staging. Export a command wrapper so the
+    # staged input is inspected inside the main command, then fail before
+    # computation when exhausted or after publication when recoverable.
+    if exhaust:
+        fault=('\'raw_reference_update.py() { '
+            'if [ "$1" = build ] && grep -q GCF_2.1 group.json; then exit 143; fi; '
+            'command raw_reference_update.py "$@"; }; export -f raw_reference_update.py\'')
+    else:
+        fault=('\'raw_reference_update.py() { command raw_reference_update.py "$@"; '
+            'if [ "$1" = build ] && grep -q GCF_2.1 group.json && [ \'+task.attempt+\' = 1 ]; '
+            'then exit 143; fi; }; export -f raw_reference_update.py\'')
     config.write_text("conda.enabled=false\n"+
         f"env.PATH='{Path(sys.executable).parent}:'+System.getenv('PATH')\n"+
         "process { withName: 'RAW_REFERENCE_SOURCE_SHARD' {\n"+
-        f"    {directive} = {{ \"if grep -q GCF_2.1 group.json{attempt}; then exit 143; fi\" }}\n"+
+        f"    beforeScript = {{ {fault} }}\n"+
         "} }\n")
     trace=tmp_path/'trace.tsv';out=tmp_path/'out'
     command=[NEXTFLOW,'-C',f'{ROOT}/raw_query/nextflow.config,{config}','run',str(ROOT/'raw_query/main.nf'),
@@ -214,4 +222,38 @@ def test_real_dag_resource_retry_preserves_other_gcfs(tmp_path,exhaust):
     else:
         assert update.load(root/'bundle.json')['groups'].keys()=={'GCF_1.1','GCF_2.1','GCF_3.1'}
         assert (out/'sealed.json').is_file()
+
+
+@pytest.mark.skipif(not NEXTFLOW,reason='Set COVERAGEMAP_TEST_NEXTFLOW')
+def test_nhb_query_budget_and_fixed_threads_on_retry(tmp_path):
+    # Exercise the module's Rust caller-budget guard with a small Python payload;
+    # the scoring algorithm itself is outside this scheduler/admission test.
+    spec,_=_fixture(tmp_path)
+    payload=base64.b64encode(json.dumps(spec).encode()).decode()
+    source=tmp_path/'guard.nf'
+    source.write_text(f"include {{ RAW_QUERY_CHUNK }} from '{ROOT}/modules/local/raw_query_chunk/main'\n"+
+        "workflow { RAW_QUERY_CHUNK(channel.value(tuple([id:'budget'], ['"+payload+"'], [])), "+
+        f"channel.value(files('{ROOT}/bin/*.py'))) }}\n")
+    config=tmp_path/'guard.config'
+    fault=('\'raw_query_chunk.py() { command raw_query_chunk.py "$@"; '
+        'if [ "$1" != --version ] && [ \'+task.attempt+\' = 1 ]; '
+        'then exit 143; fi; }; export -f raw_query_chunk.py\'')
+    config.write_text("conda.enabled=false\n"+
+        f"env.PATH='{Path(sys.executable).parent}:'+System.getenv('PATH')\n"+
+        "params.query_cpus=1\nparams.query_memory='4 GB'\nparams.query_native_memory_mib=256\n"+
+        f"params.query_tmp_dir='{tmp_path}'\n"+
+        "process { withName: 'RAW_QUERY_CHUNK' { beforeScript = { "+fault+" } } }\n")
+    trace=tmp_path/'trace.tsv'
+    run=subprocess.run([NEXTFLOW,'-C',f'{ROOT}/raw_query/nextflow.config,{config}','run',str(source),
+        '-profile','local,nhb','-work-dir',str(tmp_path/'work'),'-with-trace',str(trace)],
+        cwd=tmp_path,text=True,capture_output=True,timeout=180,
+        env=dict(os.environ,NXF_SYNTAX_PARSER='v2',PYTHONDONTWRITEBYTECODE='1'))
+    (tmp_path/'console.log').write_text(run.stdout+run.stderr)
+    assert run.returncode==0,run.stdout+run.stderr
+    rows=list(csv.DictReader(trace.open(),delimiter='\t'))
+    assert sorted((r['status'],r['exit']) for r in rows)==[('COMPLETED','0'),('FAILED','143')]
+    for row in rows:
+        a,z=row['hash'].split('/');work=next((tmp_path/'work'/a).glob(z+'*'))
+        assert '--threads 1' in (work/'.command.sh').read_text()
+        if row['status']=='COMPLETED':assert 'REUSED q00000001' in (work/'.command.out').read_text()
 
