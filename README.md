@@ -1,3 +1,5 @@
+> **Rust query candidate:** see [NHB development and acceptance handoff](docs/RUST_QUERY_ENGINE_HANDOFF.md). This branch defaults the raw_query Nextflow entry to Rust compact scoring with a separately sealed reference bundle. Explicit `--query_engine python` selects the frozen baseline. Candidate not production-ready.
+
 > Independent raw-query 1.4.0 adds lossless result arrays and shared coordinates.
 > See [storage format, legacy export and validation](docs/LOSSLESS_QUERY_RESULTS.md).
 > Historical vNext handoff: [1.3.2](docs/RAW_QUERY_VNEXT_HANDOFF.md).

@@ -4,7 +4,7 @@ process RAW_QUERY_CHUNK_COLLECT {
 
     input:
     path roster, stageAs: 'roster.json'
-    path receipts, stageAs: 'chunks/chunk????/*'
+    val receipts  // completion barrier only; validated published receipts are authoritative
     path code, stageAs: 'query_code/bin/*'
 
     output:

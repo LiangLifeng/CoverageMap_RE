@@ -68,7 +68,13 @@ def atomic_save(path, data):
 
 
 def contract(sampling_unit, min_mapq, coverage_alignment_policy, m5_policy, min_reference_depth):
+    import pysam
+    sources = Path(__file__).resolve().parent
+    implementation = {name: digest(sources/name) for name in
+                      ('raw_reference_geometry.py','raw_geometry_cache.py','raw_cram_pool.py',
+                       'coverage_core.py','alignment_geometry.py')}
     return dict(schema=SCHEMA, geometry_schema=CACHE_SCHEMA,
+                geometry_implementation=implementation, numpy_version=np.__version__, pysam_version=pysam.__version__,
                 sampling_unit=sampling_unit, min_mapq=int(min_mapq),
                 coverage_alignment_policy=coverage_alignment_policy, m5_policy=m5_policy,
                 min_reference_depth=float(min_reference_depth), strict_reference=True)
