@@ -30,7 +30,7 @@ def test_raw_native_methods_diagnostics_resume(tmp_path):
             'run', str(ROOT / 'raw_query/main.nf'), '-profile', 'local',
             '-work-dir', str(tmp_path / 'work'), '--outdir', str(tmp_path / 'results'),
             '--manifest', str(tmp_path / 'queries.tsv'), '--index', str(tmp_path / 'reference.sqlite'),
-            '--alpha', '.05', '--window_size', '1', '--reference_draws', '11',
+            '--query_engine', 'python', '--alpha', '.05', '--window_size', '1', '--reference_draws', '11',
             '--query_cpus', '1', '--diagnostics_cpus', '1', '--min_samples', '0',
             '--diagnostics_bin_dir', str(Path(sys.executable).parent),
             '--geometry_cache_dir', str(tmp_path / 'shared-cache'),

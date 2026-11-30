@@ -1,7 +1,20 @@
 #!/usr/bin/env nextflow
 include { RAW_CRAM_QUERIES } from '../workflows/raw_cram_queries'
+include { RAW_REFERENCE_GEOMETRY } from '../workflows/raw_reference_geometry'
 
 workflow {
+    if (!(params.run_mode in ['reference', 'query']))
+        error '--run_mode must be reference or query'
+    if (params.run_mode == 'reference') {
+        if (!params.index || !params.reference_geometry_dir || !params.reference_build_memory)
+            error 'Reference mode requires --index, --reference_geometry_dir and --reference_build_memory'
+        if (params.reference_build_max_forks.toInteger() < 1)
+            error '--reference_build_max_forks must be positive'
+        RAW_REFERENCE_GEOMETRY(
+            channel.value(file(params.index, checkIfExists: true)),
+            channel.value(files("${projectDir}/../bin/*.py", checkIfExists: true))
+        )
+    } else {
     if (!params.manifest || !params.index || params.alpha == null)
         error 'Specify --manifest, --index and --alpha'
     if (params.fai_map != null && params.fai_dir != null)
@@ -16,6 +29,18 @@ workflow {
         error '--query_chunk_size must be a positive integer'
     if (!(params.result_storage.toString() in ['compact', 'lossless']))
         error '--result_storage must be compact or lossless'
+    if (!(params.query_engine in ['rust', 'python']))
+        error '--query_engine must be rust or python'
+    if (params.query_max_forks.toInteger() < 1)
+        error '--query_max_forks must be positive'
+    if (params.query_engine == 'rust') {
+        if (!params.reference_geometry_dir || !params.query_native_library || !params.query_blas_library || !params.query_memory)
+            error 'Rust query requires sealed --reference_geometry_dir, --query_native_library, --query_blas_library, --query_memory'
+        if (params.result_storage != 'compact' || params.diagnostics.toString().toBoolean())
+            error 'Rust query supports compact scoring only; use explicit Python lossless baseline for diagnostics'
+        if (params.query_native_memory_mib.toInteger() < 1 || params.query_native_scratch_mib.toInteger() < 1)
+            error 'Native workspace and scratch budgets must be positive'
+    }
     RAW_CRAM_QUERIES(
         channel.value(file(params.manifest, checkIfExists: true)),
         channel.value(file(params.index, checkIfExists: true)),
@@ -24,5 +49,5 @@ workflow {
         channel.value([file("${projectDir}/../bin/diagnostics/query_similarity_plot.py", checkIfExists: true),
                        file("${projectDir}/../bin/result_storage.py", checkIfExists: true)])
     )
+    }
 }
-

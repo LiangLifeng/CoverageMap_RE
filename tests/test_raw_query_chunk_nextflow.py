@@ -35,7 +35,7 @@ def test_chunk_tail_error_retry_and_cleanup(tmp_path, level):
             'run', str(ROOT / 'raw_query/main.nf'), '-profile', 'local',
             '-work-dir', str(tmp_path / 'work'), '--outdir', str(tmp_path / 'results'),
             '--manifest', str(tmp_path / 'queries.tsv'), '--index', str(tmp_path / 'reference.sqlite'),
-            '--alpha', '.05', '--window_size', '1', '--reference_draws', '11',
+            '--query_engine', 'python', '--alpha', '.05', '--window_size', '1', '--reference_draws', '11',
             '--query_cpus', '1', '--min_samples', '0', '--query_chunk_size', '2',
             '--query_tmp_dir', str(scratch), '--diagnostics', 'false', '--result_storage', level]
     environment = dict(os.environ, NXF_SYNTAX_PARSER='v2', PYTHONDONTWRITEBYTECODE='1')
@@ -83,7 +83,7 @@ def test_chunk_stub_and_invalid_chunk_size(tmp_path, level):
     base = [NEXTFLOW, '-C', f'{ROOT}/raw_query/nextflow.config,{override}', 'run', str(ROOT/'raw_query/main.nf'),
             '-profile','local','-work-dir',str(tmp_path/'work'),'--outdir',str(tmp_path/'result'),
             '--manifest',str(tmp_path/'queries.tsv'),'--index',str(tmp_path/'reference.sqlite'),
-            '--alpha','.05','--window_size','1','--query_tmp_dir',str(tmp_path),'--diagnostics','false','--result_storage',level]
+            '--query_engine','python','--alpha','.05','--window_size','1','--query_tmp_dir',str(tmp_path),'--diagnostics','false','--result_storage',level]
     for value in ('0', '1.5'):
         completed=subprocess.run(base+['--query_chunk_size',value],cwd=tmp_path,text=True,capture_output=True,
                                  env=dict(os.environ,NXF_SYNTAX_PARSER='v2'),timeout=120)

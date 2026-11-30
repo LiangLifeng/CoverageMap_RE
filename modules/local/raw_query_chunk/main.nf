@@ -11,6 +11,8 @@ process RAW_QUERY_CHUNK {
     path 'versions.yml', emit: versions
 
     script:
+    if (params.query_engine == 'rust' && (!task.memory || task.memory.toMega() < params.query_native_memory_mib.toInteger() + 1024))
+        error 'query_memory must cover native workspace plus at least 1024 MiB caller/BLAS headroom; validate actual RSS/cgroup usage'
     """
     export PATH="\$PWD/query_code/bin:\$PATH"
     printf '%s\\n' '${payloads.join("' '")}' > payloads.txt
