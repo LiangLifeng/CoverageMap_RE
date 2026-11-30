@@ -513,9 +513,14 @@ def seal(context_path, roster_path, receipts, output):
     # Only this generation's duplicated hardlinks are removed after complete seal.
     # Published group archives remain linked at groups/<gid>/.
     stage=Path(context['stage'])
-    if (stage/'shards').is_dir():
-        (stage/'shards').rmdir()
-    stage.rmdir()
+    try:
+        if (stage/'shards').is_dir():
+            (stage/'shards').rmdir()
+        stage.rmdir()
+    except OSError as error:
+        # Publication is already complete; leave any unowned/nonempty staging
+        # for explicit operator inspection, not a destructive global sweep.
+        print(f'WARNING: retained generation directory {stage}: {error}',file=sys.stderr)
     print(Path(output).read_text(),flush=True)
 
 
