@@ -1,47 +1,77 @@
-process RAW_REFERENCE_PLAN {
-    tag 'reference-geometry-plan'
+// Shared production DAG for independent reference and update modes.
+process RAW_REFERENCE_DISPATCH {
+    tag 'sqlite-gcf-dispatch'
     input:
     path index, stageAs: 'reference.sqlite'
     path code, stageAs: 'query_code/bin/*'
     output:
-    path 'reference_plan/group-*.json', emit: specs
-    path 'reference_plan/manifest.json', emit: manifest
+    path 'dispatch', emit: directory
     script:
     def root = launchDir.resolve(params.reference_geometry_dir).toString()
     """
-    python query_code/bin/raw_reference_geometry.py plan --index "${index}" --output reference_plan --root "${root}" \
-        --sampling-unit ${params.sampling_unit} --min-mapq ${params.min_mapq} \
+    python query_code/bin/raw_reference_update.py dispatch --index "${index}" --root "${root}" --output dispatch \
+        --mode ${params.run_mode} --sampling-unit ${params.sampling_unit} --min-mapq ${params.min_mapq} \
         --coverage-alignment-policy ${params.coverage_alignment_policy} --m5-policy ${params.m5_policy} \
-        --min-reference-depth ${params.min_reference_depth}
+        --min-reference-depth ${params.min_reference_depth} \
+        --batch-groups ${params.reference_inventory_batch_groups} --batch-records ${params.reference_inventory_batch_records}
     """
 }
 
-process RAW_REFERENCE_BUILD {
-    tag "${spec.simpleName}"
+process RAW_REFERENCE_INVENTORY {
+    tag "${batch_id}"
     input:
-    path spec
+    tuple val(batch_id), path(batch, stageAs: 'batch.json'), path(context, stageAs: 'context.json')
+    path index, stageAs: 'reference.sqlite'
+    path code, stageAs: 'query_code/bin/*'
+    output:
+    path 'inventory', emit: directory
+    script:
+    """
+    python query_code/bin/raw_reference_update.py inventory --index "${index}" --batch "${batch}" \
+        --context "${context}" --output inventory --workers ${task.cpus} \
+        --max-files ${params.reference_shard_files} --target-mib ${params.reference_shard_mib}
+    """
+}
+
+process RAW_REFERENCE_SOURCE_SHARD {
+    tag "${key.getGroupTarget()}:${sid}"
+    input:
+    tuple val(key), val(sid), val(group_origin), val(context_origin), path(group, stageAs: 'group.json'), path(shard, stageAs: 'shard.json'), path(context, stageAs: 'context.json')
+    path code, stageAs: 'query_code/bin/*'
+    output:
+    tuple val(key), val(sid), val(group_origin), val(context_origin), path('shard_receipt.json'), emit: receipt
+    script:
+    """
+    python query_code/bin/raw_reference_update.py build --group "${group}" --shard "${shard}" \
+        --context "${context}" --output shard_receipt.json --workers ${task.cpus}
+    """
+}
+
+process RAW_REFERENCE_GCF_GATHER {
+    tag "${gid}"
+    input:
+    tuple val(gid), path(group, stageAs: 'group.json'), path(context, stageAs: 'context.json'), path(receipts, stageAs: 'shard????/*')
     path code, stageAs: 'query_code/bin/*'
     output:
     path 'group_receipt.json', emit: receipt
     script:
-    def root = launchDir.resolve(params.reference_geometry_dir).toString()
     """
-    python query_code/bin/raw_reference_geometry.py build --spec "${spec}" --root "${root}" --receipt group_receipt.json
+    python query_code/bin/raw_reference_update.py gather --group "${group}" --context "${context}" \
+        --receipts shard*/shard_receipt.json --output group_receipt.json --workers ${task.cpus}
     """
 }
 
 process RAW_REFERENCE_SEAL {
-    tag 'reference-geometry-seal'
+    tag 'reference-receipt-seal'
     input:
-    path manifest
-    path receipts, stageAs: 'group????/*'
+    path dispatch
+    path receipts, stageAs: 'receipt????/*'
     path code, stageAs: 'query_code/bin/*'
     output:
     path 'sealed.json', emit: sealed
     script:
-    def root = launchDir.resolve(params.reference_geometry_dir).toString()
     """
-    python query_code/bin/raw_reference_geometry.py seal --manifest "${manifest}" --root "${root}" \
-        --receipts group*/group_receipt.json --output sealed.json
+    python query_code/bin/raw_reference_update.py seal --context "${dispatch}/context.json" \
+        --roster "${dispatch}/roster.json" --receipts receipt*/*.json --output sealed.json
     """
 }

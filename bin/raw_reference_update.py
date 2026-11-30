@@ -137,8 +137,9 @@ def dispatch(index, root, output, mode, c, batch_groups, batch_records):
     output.mkdir()
     context=dict(schema=SCHEMA,generation=generation,stage=str(stage),root=str(root),
                  mode=mode,contract=c,index=index_stamp,index_sha256=index_sha,
-                 previous_bundle_sha256=previous,prior_groups=prior_groups,roster=roster)
+                 previous_bundle_sha256=previous)
     frozen.save(output/'context.json',context)
+    frozen.save(output/'roster.json',dict(schema=SCHEMA,generation=generation,groups=roster))
     # Large GCFs are released first. Small groups are batched by metadata row cost.
     batches=[]; current=[]; n=0
     for entry in sorted(roster,key=lambda x:(-x['raw_count'],x['gcf'])):
@@ -151,7 +152,8 @@ def dispatch(index, root, output, mode, c, batch_groups, batch_records):
     for i,batch in enumerate(batches):
         bid=f'b{i:06d}'
         p=output/f'{bid}.json'
-        frozen.save(p,dict(schema=SCHEMA,batch=bid,groups=batch))
+        frozen.save(p,dict(schema=SCHEMA,generation=generation,batch=bid,
+                            groups=[dict(r,prior=prior_groups.get(r['gcf'])) for r in batch]))
         jobs.append(dict(batch=bid,spec=str(p),context=str(output/'context.json')))
     write_tsv(output/'jobs.tsv',('batch','spec','context'),jobs)
     print(json.dumps(dict(stage='dispatch',generation=generation,groups=len(roster),
@@ -226,7 +228,7 @@ def inventory(index, batch_path, context_path, output, workers, max_files, targe
     if frozen.stamp(index)!=context['index']:
         raise ValueError('Inventory index mismatch')
     batch=load(batch_path)
-    if batch['schema']!=SCHEMA:
+    if batch['schema']!=SCHEMA or batch['generation']!=context['generation']:
         raise ValueError('Invalid inventory batch')
     c=context['contract'];root=Path(context['root']);pol=frozen.policies(c)
     output=Path(output).resolve();output.mkdir()
@@ -256,7 +258,7 @@ def inventory(index, batch_path, context_path, output, workers, max_files, targe
                 sources=[dict(id=r['id'],sample=r['Sample'],source=s) for r,s in zip(eligible,stamps)]
                 spec=dict(schema=frozen.SCHEMA,gcf=gcf,contract=c,fna=fna,fai=fai,sources=sources)
                 gid=frozen.identity(spec)
-                prior=context['prior_groups'].get(gcf)
+                prior=entry.get('prior')
                 target=root/'groups'/gid
                 if target.exists():
                     expected_sha=prior['manifest_sha256'] if prior and prior['id']==gid else None
@@ -301,11 +303,10 @@ def inventory(index, batch_path, context_path, output, workers, max_files, targe
                     print(json.dumps(dict(stage='inventory',gcf=gcf,state='build',
                                           rows=len(sources),shards=len(shards))),flush=True)
                     continue
-            p=output/f'ready-{len(ready):06d}.json';frozen.save(p,row)
-            ready.append(dict(receipt=str(p)))
+            ready.append(row)
     frozen.verify_stamp(context['index'])
     write_tsv(output/'tasks.tsv',('gid','nshards','shard_id','group','shard','context'),jobs)
-    write_tsv(output/'ready.tsv',('receipt',),ready)
+    frozen.save(output/'ready.json',ready)
     print(json.dumps(dict(stage='inventory',batch=batch['batch'],ready=len(ready),shards=len(jobs))),flush=True)
 
 
@@ -421,18 +422,29 @@ def gather(group_path, context_path, receipts, output, workers):
         # Parallel verification, not repeated at global seal.
         sha=validate_group(root,spec,pool)
     frozen.save(output,receipt(context,spec['gcf'],group['raw_count'],len(records),'built',gid,sha))
+    # The group is durably published; remove only this group's temporary links,
+    # in its own gather task rather than a serial full-database cleanup.
+    shutil.rmtree(Path(context['stage'])/'shards'/gid)
     print(json.dumps(dict(stage='gather',gcf=spec['gcf'],sources=len(records))),flush=True)
 
 
-def seal(context_path, receipts, output):
+def seal(context_path, roster_path, receipts, output):
     """Receipt-only global barrier. No per-CRAM filesystem or decode operations."""
     context=load(context_path);check_context(context)
     root=Path(context['root'])
-    expected={r['gcf']:r['raw_count'] for r in context['roster']}
+    roster=load(roster_path)
+    if roster['schema']!=SCHEMA or roster['generation']!=context['generation']:
+        raise ValueError('Invalid target roster generation')
+    expected={r['gcf']:r['raw_count'] for r in roster['groups']}
+    if len(expected)!=len(roster['groups']):
+        raise ValueError('Duplicate target GCF')
     observed={}
     groups={};counts={'reused':0,'built':0,'excluded':0};eligible=0
-    for p in receipts:
-        row=load(p)
+    def rows():
+        for p in receipts:
+            item=load(p)
+            yield from item if isinstance(item,list) else [item]
+    for row in rows():
         gcf=row['gcf']
         if (row['schema']!=SCHEMA or row['generation']!=context['generation']
                 or gcf in observed or gcf not in expected or row['raw_count']!=expected[gcf]
@@ -464,7 +476,14 @@ def seal(context_path, receipts, output):
             if prior!=bundle:
                 raise ValueError('Bundle changed concurrently; refusing publication')
         if prior is not None:
-            frozen.atomic_save(versions/(sha+'.json'),prior)
+            old_version=versions/(sha+'.json')
+            if not old_version.exists():
+                try:
+                    os.link(target,old_version)
+                except FileExistsError:
+                    pass
+            if frozen.digest(old_version)!=sha:
+                raise ValueError('Prior bundle version identity conflict')
         with tempfile.TemporaryDirectory(dir=root,prefix='.bundle-publish-') as tmp:
             pending=Path(tmp)/'bundle.json'
             frozen.save(pending,bundle)
@@ -482,13 +501,21 @@ def seal(context_path, receipts, output):
                 os.replace(pending,target)
             else:
                 new_sha=sha
-            os.fsync(lock.fileno())
+            for directory in (root,versions):
+                fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
     frozen.save(output,dict(schema=SCHEMA,generation=context['generation'],
                             bundle_sha256=frozen.digest(target),groups=len(groups),
                             raw_records=sum(expected.values()),eligible_records=eligible,**counts))
     # Only this generation's duplicated hardlinks are removed after complete seal.
     # Published group archives remain linked at groups/<gid>/.
-    shutil.rmtree(Path(context['stage']))
+    stage=Path(context['stage'])
+    if (stage/'shards').is_dir():
+        (stage/'shards').rmdir()
+    stage.rmdir()
     print(Path(output).read_text(),flush=True)
 
 
@@ -522,6 +549,7 @@ def main():
     g.add_argument('--receipts',type=Path,nargs='+',required=True)
     s=sub.add_parser('seal')
     s.add_argument('--context',type=Path,required=True)
+    s.add_argument('--roster',type=Path,required=True)
     s.add_argument('--output',type=Path,required=True)
     s.add_argument('--receipts',type=Path,nargs='+',required=True)
     a=p.parse_args()
@@ -535,7 +563,7 @@ def main():
     elif a.cmd=='gather':
         gather(a.group,a.context,a.receipts,a.output,a.workers)
     else:
-        seal(a.context,a.receipts,a.output)
+        seal(a.context,a.roster,a.receipts,a.output)
 
 
 if __name__=='__main__':

@@ -3,13 +3,20 @@ include { RAW_CRAM_QUERIES } from '../workflows/raw_cram_queries'
 include { RAW_REFERENCE_GEOMETRY } from '../workflows/raw_reference_geometry'
 
 workflow {
-    if (!(params.run_mode in ['reference', 'query']))
-        error '--run_mode must be reference or query'
-    if (params.run_mode == 'reference') {
+    if (!(params.run_mode in ['reference', 'update', 'query']))
+        error '--run_mode must be reference, update or query'
+    if (params.run_mode in ['reference', 'update']) {
         if (!params.index || !params.reference_geometry_dir)
-            error 'Reference mode requires --index and --reference_geometry_dir'
-        if (params.reference_build_max_forks != null && !(params.reference_build_max_forks.toString() ==~ /[1-9][0-9]*/))
-            error '--reference_build_max_forks must be positive'
+            error 'Reference/update mode requires --index and --reference_geometry_dir'
+        def positive = [params.reference_inventory_batch_groups, params.reference_inventory_batch_records,
+                        params.reference_inventory_cpus, params.reference_build_cpus, params.reference_gather_cpus,
+                        params.reference_shard_files, params.reference_shard_mib]
+        if (positive.any { value -> !(value.toString() ==~ /[1-9][0-9]*/) })
+            error 'Reference/update batch, shard and CPU parameters must be positive integers'
+        def optional = [params.reference_inventory_max_forks, params.reference_build_max_forks,
+                        params.reference_gather_max_forks, params.reference_queue_size]
+        if (optional.any { value -> value != null && !(value.toString() ==~ /[1-9][0-9]*/) })
+            error 'Reference/update concurrency and queue limits must be positive integers'
         RAW_REFERENCE_GEOMETRY(
             channel.value(file(params.index, checkIfExists: true)),
             channel.value(files("${projectDir}/../bin/*.py", checkIfExists: true))
