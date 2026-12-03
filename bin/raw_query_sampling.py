@@ -29,6 +29,80 @@ class UnitDraw:
     sampling_status: str
 
 
+@dataclass(frozen=True)
+class ReferenceCandidates:
+    """Owned, validated IDs for one immutable reference pool and mate side."""
+    pool: object
+    indices: np.ndarray
+    available_bases: int
+
+
+def prepare_reference_units(pool, mate_side):
+    """Prepare once per reference/mate; caller releases before the next pool."""
+    ids = _validated_ids(pool, compatible_reference_ids(pool, mate_side))
+    available = int(pool.unit_bases[ids].sum(dtype=np.int64))
+    ids.flags.writeable = False
+    return ReferenceCandidates(pool, ids, available)
+
+
+def _validate_target(target_bases, tolerance_bp):
+    if not isinstance(target_bases, (int, np.integer)) or target_bases < 0:
+        raise ValueError('target_bases must be nonnegative integer')
+    if not isinstance(tolerance_bp, (int, np.integer)) or tolerance_bp < 0:
+        raise ValueError('tolerance_bp must be nonnegative integer')
+
+
+def _validated_ids(pool, eligible_ids):
+    ids = np.asarray(eligible_ids, dtype=np.intp)
+    if ids.ndim != 1 or np.any(ids < 0) or np.any(ids >= len(pool)):
+        raise ValueError('eligible_ids must be unique in-range unit IDs')
+    # arange/flatnonzero already produce strictly increasing unique IDs. Avoid
+    # constructing a full unique set for that common case; preserve arbitrary
+    # unique input order and the legacy duplicate rejection for all other IDs.
+    if len(ids) > 1 and np.any(ids[1:] <= ids[:-1]) and len(np.unique(ids)) != len(ids):
+        raise ValueError('eligible_ids must be unique in-range unit IDs')
+    return ids
+
+
+def _draw_candidates(pool, ids, available, rng, target_bases, tolerance_bp):
+    if target_bases == 0 or not len(ids):
+        return UnitDraw(ids[:0], 0, int(target_bases), 0,
+                        -int(target_bases), False, 'NO_ELIGIBLE_UNITS')
+    # Retain the full original permutation, including its exact RNG consumption.
+    order = rng.permutation(ids)
+    accumulated = 0
+    best, actual = len(ids), 0
+    for start in range(0, len(ids), 65536):
+        running = np.cumsum(pool.unit_bases[order[start:start+65536]], dtype=np.int64)
+        at = int(np.searchsorted(running, int(target_bases)-accumulated, side='left'))
+        if at < len(running):
+            best = start + at + 1
+            after = accumulated + int(running[at])
+            before = accumulated + int(running[at-1]) if at else accumulated
+            actual = after
+            # The empty prefix is forbidden; ties prefer the shorter nonempty one.
+            if start + at > 0 and abs(before-target_bases) <= abs(after-target_bases):
+                best -= 1
+                actual = before
+            break
+        accumulated += int(running[-1])
+        actual = accumulated
+    chosen = order[:best]
+    delta = actual - int(target_bases)
+    status = 'EXACT' if delta == 0 else 'OVERSHOOT' if delta > 0 else 'UNDERSHOOT'
+    return UnitDraw(chosen, actual, int(target_bases), available, delta,
+                    abs(delta) <= tolerance_bp, status)
+
+
+def select_prepared_units(pool, candidates, rng, target_bases, tolerance_bp):
+    """Exact legacy draw from cached candidates; immutable pool is required."""
+    _validate_target(target_bases, tolerance_bp)
+    if not isinstance(candidates, ReferenceCandidates) or candidates.pool is not pool:
+        raise ValueError('Prepared candidates belong to a different reference pool')
+    return _draw_candidates(pool, candidates.indices, candidates.available_bases,
+                            rng, target_bases, tolerance_bp)
+
+
 def query_arms(pool, sampling_unit, reference_draws):
     """Separate PE mate-stratified draws without dividing query depth by two."""
     if sampling_unit not in ('read', 'fragment'):
@@ -74,32 +148,10 @@ def select_nearest_units(pool, eligible_ids, rng, target_bases, tolerance_bp):
     report the deficit. Out-of-tolerance draws retain their geometry for QC,
     but must not silently enter an accepted reference distribution.
     """
-    if not isinstance(target_bases, (int, np.integer)) or target_bases < 0:
-        raise ValueError('target_bases must be nonnegative integer')
-    if not isinstance(tolerance_bp, (int, np.integer)) or tolerance_bp < 0:
-        raise ValueError('tolerance_bp must be nonnegative integer')
-    ids = np.asarray(eligible_ids, dtype=np.intp)
-    if ids.ndim != 1 or np.any(ids < 0) or np.any(ids >= len(pool)) or len(np.unique(ids)) != len(ids):
-        raise ValueError('eligible_ids must be unique in-range unit IDs')
-    if target_bases == 0 or not len(ids):
-        return UnitDraw(ids[:0], 0, int(target_bases), 0,
-                        -int(target_bases), False, 'NO_ELIGIBLE_UNITS')
-    available = int(pool.unit_bases[ids].sum(dtype=np.int64))
-    order = rng.permutation(ids)
-    running = np.cumsum(pool.unit_bases[order], dtype=np.int64)
-    at = int(np.searchsorted(running, target_bases, side='left'))
-    best = min(len(ids), at + 1)
-    if at > 0:
-        before = int(running[at - 1])
-        after = int(running[at]) if at < len(ids) else before
-        if abs(before - target_bases) <= abs(after - target_bases):
-            best = at
-    chosen = order[:best]
-    actual = int(running[best - 1])
-    delta = actual - int(target_bases)
-    status = 'EXACT' if delta == 0 else 'OVERSHOOT' if delta > 0 else 'UNDERSHOOT'
-    return UnitDraw(chosen, actual, int(target_bases), available, delta,
-                    abs(delta) <= tolerance_bp, status)
+    _validate_target(target_bases, tolerance_bp)
+    ids = _validated_ids(pool, eligible_ids)
+    available = int(pool.unit_bases[ids].sum(dtype=np.int64)) if target_bases and len(ids) else 0
+    return _draw_candidates(pool, ids, available, rng, target_bases, tolerance_bp)
 
 
 def high_depth_options(mode='full', target_depth=None):
