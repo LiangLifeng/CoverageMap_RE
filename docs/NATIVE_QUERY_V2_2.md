@@ -1,8 +1,27 @@
 # Native Query Engine V2.2
 
-V2.2 builds on V2.1 `dbfce17845fb8a7318291fdf901914c231383be9`. The native
-sampling ABI remains 2. Rebuild the library in an independent release
-directory and pin the library digest in each new plan.
+The 2026-12-03 NHB freeze uses source commit
+`7263d6e56945c1886b5ab89bc2608364c5be9802` and sampling ABI 2. The default
+release library has SHA256
+`2d93a6f0ab8953007bf272f4a09bb8afb800f57c5b8d3f48aab27cb178f449ac`.
+It was built on x86_64 Linux GNU with Rust and Cargo 1.85.1 using
+`cargo build --release --offline --locked` and default features.
+
+PRs [#3](https://github.com/LiangLifeng/CoverageMap_RE/pull/3),
+[#4](https://github.com/LiangLifeng/CoverageMap_RE/pull/4),
+[#5](https://github.com/LiangLifeng/CoverageMap_RE/pull/5), and
+[#6](https://github.com/LiangLifeng/CoverageMap_RE/pull/6) form an ancestry
+chain through the frozen commit. The `native-query-v2.2` tag identifies the
+tested source. The unified development branch adds release documentation
+after that commit. The [NHB run guide](NHB_NATIVE_QUERY_V2_2.md) describes
+the versioned installation, runtime receipts, and compatible planner.
+
+NHB acceptance compared 13,000 draws in 13 paired runs against V2.1.
+Ordered selected IDs, PCG64 state, counts, evidence, statistics and compact
+results matched. Across the six primary pairs, sampling CPU fell 13.87%
+and summed end-to-end wall time fell 8.31%. The long-tail 1 CPU case measured
+1.8% longer on the first pair and 7.4% shorter after reversing run order.
+The full acceptance report is in the PR and the frozen NHB release.
 
 ## Sampling and profiles
 
