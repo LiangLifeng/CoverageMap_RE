@@ -230,28 +230,6 @@ impl Job {
         }
         Ok(())
     }
-    #[inline]
-    fn interval(self, max: u64) -> u64 {
-        // NumPy random_interval: descending Fisher-Yates, masked rejection;
-        // use the original bit-generator C functions, not a new RNG/seed.
-        if max == 0 { return 0; }
-        let mask = u64::MAX >> max.leading_zeros();
-        unsafe {
-            if max <= u32::MAX as u64 {
-                let next: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(self.next32);
-                loop {
-                    let value = u64::from(next(self.state as *mut c_void)) & mask;
-                    if value <= max { return value; }
-                }
-            } else {
-                let next: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(self.next64);
-                loop {
-                    let value = next(self.state as *mut c_void) & mask;
-                    if value <= max { return value; }
-                }
-            }
-        }
-    }
 }
 
 #[repr(C)]
@@ -271,10 +249,38 @@ struct Draw {
     ids: Vec<u64>,
     evidence: Evidence,
 }
+#[inline]
+fn shuffle_range<T>(order: &mut [T], mut last: usize, stop: usize, mut next: impl FnMut() -> u64) {
+    // NumPy's random_interval mask is constant between powers of two. Keep
+    // every descending swap and retry, including the original RNG calls.
+    while last > stop {
+        let mask = u64::MAX >> (last as u64).leading_zeros();
+        let floor = stop.max((mask >> 1) as usize);
+        for i in (floor + 1..=last).rev() {
+            let j = loop {
+                let index = (next() & mask) as usize;
+                if index <= i { break index; }
+            };
+            order.swap(i, j);
+        }
+        last = floor;
+    }
+}
+
 fn shuffle<T>(order: &mut [T], job: Job) {
-    for i in (1..order.len()).rev() {
-        let j = job.interval(i as u64) as usize;
-        order.swap(i, j);
+    let last = order.len().saturating_sub(1);
+    if last == 0 { return; }
+    let u32_last = u32::MAX as usize;
+    let state = job.state as *mut c_void;
+    // NumPy chooses the callback by the interval bound, independent of the
+    // stored index type. The FFI entry points validate the borrowed PCG64 job.
+    unsafe {
+        if last > u32_last {
+            let next: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(job.next64);
+            shuffle_range(order, last, u32_last, || next(state));
+        }
+        let next: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(job.next32);
+        shuffle_range(order, last.min(u32_last), 0, || u64::from(next(state)));
     }
 }
 
