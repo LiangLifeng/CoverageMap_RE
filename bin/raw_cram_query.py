@@ -444,7 +444,7 @@ def _calculate(spec, output, resources, *, extractor):
 
     def reference_pool(ref):
         if native_mode:
-            return load_reference(ref, layout)
+            return load_reference(ref, layout, pool_factory=native.geometry_pool)
         return cached_extract(ref["CramFilePath"], layout, extractor, cache_dir=cache_dir, **policies)
 
     stage_event("query_decode")
@@ -648,7 +648,52 @@ def _calculate(spec, output, resources, *, extractor):
                                             lengths=lengths, threshold=config["jaccard_coverage_threshold"])
                 audit["full_coverage_calculations"] = 1
                 audit["query_similarity_calculations"] = 1
-            for number in slots:
+
+            native_sampled = (native_mode and sampled_references
+                              and all(draw_arms[number] is not None for number in slots))
+            if native_sampled:
+                # A reference group is already ordered by the frozen draw IDs.
+                # Each job receives its original independent NumPy PCG64 state.
+                jobs = []
+                for number in slots:
+                    arm = draw_arms[number]
+                    generator, _ = rng(config["seed"], qid, query["Sample"], query["GCFID"],
+                                       "read-units", number)
+                    jobs.append((number, arm.mate_side, arm.target_bases,
+                                 config.get("sampling_tolerance_bp", 150), generator))
+                for number, evidence in native.sample_reference(pool, jobs):
+                    draw = draws[number]
+                    target_bases = int(draw["target_bases"])
+                    actual_bases = int(evidence.actual)
+                    delta = actual_bases - target_bases
+                    accepted = bool(evidence.units) and abs(delta) <= draw["tolerance_bp"]
+                    sampling_status = ("NO_ELIGIBLE_UNITS" if not evidence.units else
+                                       "EXACT" if delta == 0 else
+                                       "OVERSHOOT" if delta > 0 else "UNDERSHOOT")
+                    draw.update(geometry_cache_hit=cache_hit,
+                                sampling_status=sampling_status,
+                                sampling_delta_bases=delta,
+                                available_bases=int(evidence.available),
+                                tolerance_accepted=accepted)
+                    if not evidence.units:
+                        draw.update(status="ERROR", error="No eligible reference units for requested mate-side")
+                        continue
+                    profile = int(evidence.profile)
+                    if native.stats(profile)[0] != actual_bases:
+                        raise NativeError("Native draw/profile aligned mass mismatch")
+                    draw_profiles[number] = profile
+                    audit["query_similarity_calculations"] += 1
+                    draw.update(status="READY" if accepted else "OUT_OF_TOLERANCE",
+                                selected_ids_sha256=bytes(evidence.sha256).hex(),
+                                selected_units=int(evidence.units),
+                                selected_reads=int(evidence.reads),
+                                selected_fragments=int(evidence.fragments),
+                                selected_segments=int(evidence.segments),
+                                selected_blocks=int(evidence.blocks),
+                                overshoot_bases=max(0, delta),
+                                target_depth=target_bases/layout.length,
+                                actual_bases=actual_bases, actual_depth=actual_bases/layout.length)
+            for number in (() if native_sampled else slots):
                 draw = draws[number]
                 draw['geometry_cache_hit'] = cache_hit
                 if full is None:

@@ -277,7 +277,7 @@ class ReferenceBundle:
             ref['geometry']=dict(row,archive=str(archive))
 
 
-def load_reference(ref, layout):
+def load_reference(ref, layout, *, pool_factory=None):
     """Fail closed; never decode or recreate reference geometry in query mode."""
     row=ref['geometry']
     archive=Path(row['archive'])
@@ -285,7 +285,7 @@ def load_reference(ref, layout):
         st=archive.stat()
         if st.st_size!=row['archive_size'] or st.st_mtime_ns!=row['archive_mtime_ns']:
             raise NativeError(f'Sealed geometry changed: {archive}')
-        pool,observed,missing=_read_cache(archive,layout)
+        pool,observed,missing=_read_cache(archive,layout,pool_factory=pool_factory)
         return pool,observed,missing,True
     except (OSError,ValueError,KeyError,EOFError) as exc:
         raise NativeError(f'Invalid sealed reference geometry {archive}: {exc}') from exc

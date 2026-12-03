@@ -1,4 +1,4 @@
-"""Score-only Rust adapter; frozen Python RNG/source selection stays authoritative."""
+"""Native geometry, reference sampling and scoring; frozen seed/source selection."""
 import ctypes as C
 import hashlib
 import math
@@ -10,6 +10,7 @@ import tempfile
 import numpy as np
 
 from bin.jaccard_breadth import thresholds
+from bin.native_reference_sampler import bind_sampling, NativeReferencePool, sample_batches, u64_geometry
 
 U64 = C.POINTER(C.c_uint64)
 F64 = C.POINTER(C.c_double)
@@ -66,6 +67,10 @@ def _load(path):
         fn.restype, fn.argtypes = restype, argtypes
     if lib.cm_abi() != 1:
         raise NativeError('Unsupported native scorer ABI')
+    try:
+        bind_sampling(lib)
+    except (AttributeError, ValueError) as exc:
+        raise NativeError("Rebuild the Rust library with native reference sampling support") from exc
     return lib
 
 
@@ -84,7 +89,8 @@ def admit(library, blas, memory_mib, scratch_mib, threads):
         raise _error(lib)
     return dict(native_library=native, native_blas=backend,
                 native_memory_mib=memory_mib, native_scratch_mib=scratch_mib,
-                native_numeric_contract='integer-gram-f64-epsilon-v1')
+                native_numeric_contract='integer-gram-f64-epsilon-v1',
+                native_sampling_contract='numpy-pcg64-permutation-prefix-v1')
 
 
 def _u64(values):
@@ -151,12 +157,18 @@ class NativeScorer:
         if rc:
             raise _error(self.lib)
 
+    def geometry_pool(self, coordinates, metadata, genome_len):
+        return NativeReferencePool(self, coordinates, metadata, genome_len)
+
+    def sample_reference(self, pool, jobs):
+        return sample_batches(self, pool, jobs)
+
     def add(self, pool, ids):
         # Native traversal consumes the exact sampled CSR rows directly; no np.repeat,
         # selected-block copies, or Python per-window operations.
         geometry = getattr(pool, '_native_geometry', None)
         if geometry is None:
-            geometry = tuple(_u64(getattr(pool, key)) for key in ('starts','ends','indptr'))
+            geometry = tuple(u64_geometry(getattr(pool, key)) for key in ('starts','ends','indptr'))
             pool._native_geometry = geometry
         starts, ends, indptr = geometry
         ids = _u64(ids)
