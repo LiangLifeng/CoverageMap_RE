@@ -1,5 +1,6 @@
 //! Exact integer geometry and bounded-scratch scoring. No third-party Rust crates.
-//! Linux C ABI, version 1. The caller owns the source geometry and the draw order.
+//! Linux C ABI 1, with a separately versioned native reference sampling extension.
+mod reference_sampling;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::{File, OpenOptions};

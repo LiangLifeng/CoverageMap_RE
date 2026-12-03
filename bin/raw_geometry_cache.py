@@ -39,28 +39,32 @@ def _source_ids_unique(ids):
     return np.unique(ids).size == ids.size
 
 
-def _read_cache(path, reference):
+def _read_cache(path, reference, *, pool_factory=None):
     with np.load(path, allow_pickle=False) as data:
         info = json.loads(str(data["metadata"].item()))
         if info["schema"] != CACHE_SCHEMA or info["genome_len"] != reference.length:
             raise ValueError("Stale geometry cache")
-        # Each NPZ member is independently materialized by np.load; these
-        # arrays remain valid after the archive closes. BlockPool retains
-        # coordinate arrays read-only, and EXTRA arrays remain writable.
-        pool = BlockPool(data["starts"], data["ends"],
-                         data["indptr"], reference.length)
-        for field in EXTRA:
-            setattr(pool, field, data[field])
-        if any(getattr(pool, field).ndim != 1 or
-               getattr(pool, field).dtype.kind not in 'iu' or
-               len(getattr(pool, field)) != len(pool) for field in EXTRA):
-            raise ValueError("Incomplete geometry cache")
-        if (not _source_ids_unique(pool.source_unit_ids) or
-                np.any(pool.source_unit_ids < 0) or np.any(pool.unit_fragment_ids < 0) or
-                np.any(pool.unit_read_counts < 1) or
-                np.any(pool.unit_segment_counts < pool.unit_read_counts) or
-                not np.isin(pool.unit_mate_sides, [0, 1, 2]).all()):
-            raise ValueError("Invalid cached unit metadata")
+        if pool_factory is not None:
+            pool = pool_factory(tuple(data[name] for name in ("starts", "ends", "indptr")),
+                                {field: data[field] for field in EXTRA}, reference.length)
+        else:
+            # Each NPZ member is independently materialized by np.load; these
+            # arrays remain valid after the archive closes. BlockPool retains
+            # coordinate arrays read-only, and EXTRA arrays remain writable.
+            pool = BlockPool(data["starts"], data["ends"],
+                             data["indptr"], reference.length)
+            for field in EXTRA:
+                setattr(pool, field, data[field])
+            if any(getattr(pool, field).ndim != 1 or
+                   getattr(pool, field).dtype.kind not in 'iu' or
+                   len(getattr(pool, field)) != len(pool) for field in EXTRA):
+                raise ValueError("Incomplete geometry cache")
+            if (not _source_ids_unique(pool.source_unit_ids) or
+                    np.any(pool.source_unit_ids < 0) or np.any(pool.unit_fragment_ids < 0) or
+                    np.any(pool.unit_read_counts < 1) or
+                    np.any(pool.unit_segment_counts < pool.unit_read_counts) or
+                    not np.isin(pool.unit_mate_sides, [0, 1, 2]).all()):
+                raise ValueError("Invalid cached unit metadata")
         if int(pool.total_bases) != info["aligned_bases"]:
             raise ValueError("Geometry cache mass mismatch")
         pool.sampling_unit = info['sampling_unit']
