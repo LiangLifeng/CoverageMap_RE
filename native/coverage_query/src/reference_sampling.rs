@@ -3,6 +3,8 @@
 //! are borrowed only for the duration of a synchronous FFI call.
 use super::{checked_add, checked_mul, guarded, input, output, Engine, Result, MIB};
 use std::{ffi::c_void, ptr, slice, thread};
+mod preparation;
+use preparation::FusedCandidates;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -58,6 +60,11 @@ impl IntArray {
 // fragment IDs, mate sides, and (for sampling only) derived unit bases.
 fn validate_geometry(a: &[IntArray], genome: u64, masses: &mut [u64],
                      budget: usize) -> Result<u64> {
+    validate_geometry_and_prepare(a, genome, masses, budget, None)
+}
+
+fn validate_geometry_and_prepare(a: &[IntArray], genome: u64, masses: &mut [u64],
+                                 budget: usize, mut prepared: Option<&mut FusedCandidates>) -> Result<u64> {
     for &v in a { v.check()?; }
     if genome == 0 || a[0].len != a[1].len || a[2].len == 0 {
         return Err("invalid native geometry dimensions".into());
@@ -85,19 +92,30 @@ fn validate_geometry(a: &[IntArray], genome: u64, masses: &mut [u64],
         if previous_source.map_or(false, |p| p >= source) { ordered = false; }
         previous_source = Some(source);
         let reads = a[4].get(i)?;
-        if reads == 0 || a[5].get(i)? < reads || a[7].get(i)? > 2 {
+        let side = a[7].get(i)?;
+        if reads == 0 || a[5].get(i)? < reads || side > 2 {
             return Err("invalid cached unit metadata".into());
         }
         a[6].get(i)?; // Reject negative fragment IDs.
         total = total.checked_add(bases).ok_or("total mass overflow")?;
         if total > i64::MAX as u64 { return Err("aligned-base total exceeds int64".into()); }
         *mass = bases;
+        if let Some(p) = prepared.as_deref_mut() {
+            p.record(i, side as usize, bases);
+        }
     }
     // Sealed current archives are strictly ordered. Preserve the old acceptance
     // of arbitrary unique source order without changing the original arrays.
     if !ordered {
-        if checked_mul(n, 8)? > budget {
+        let required = checked_mul(n, 8)?;
+        if required > budget {
             return Err("unordered source-ID validation exceeds native workspace".into());
+        }
+        // Sorting a historical unordered archive is a temporary allocation.
+        // Evict optional membership before sorting if its coexistence would
+        // exceed the same budget; keep all fused summaries.
+        if let Some(p) = prepared.as_deref_mut() {
+            if p.bitmap_bytes()? > budget - required { p.clear_members(); }
         }
         let mut ids = Vec::new();
         ids.try_reserve_exact(n).map_err(|e| e.to_string())?;
@@ -121,6 +139,8 @@ pub struct Prepared {
     count: usize,
     available: u64,
     min_mass: u64,
+    // Optional fused membership still resident in the owning pool.
+    resident_bytes: usize,
 }
 fn narrow(n: usize) -> bool { n.saturating_sub(1) <= u32::MAX as usize }
 fn reserve<T>(n: usize) -> Result<Vec<T>> {
@@ -162,15 +182,16 @@ impl Prepared {
             for i in 0..n { if roles.get(i)? == side as u64 { ids.push(i as u64); } }
             CandidateIds::Wide(ids)
         };
-        Ok(Self { ids, units: n, count, available, min_mass })
+        Ok(Self { ids, units: n, count, available, min_mass, resident_bytes: 0 })
     }
     fn width(&self) -> usize { if narrow(self.units) { 4 } else { 8 } }
     fn bytes(&self) -> Result<usize> {
-        match &self.ids {
-            CandidateIds::All(_) => Ok(0),
-            CandidateIds::Narrow(v) => checked_mul(v.capacity(), 4),
-            CandidateIds::Wide(v) => checked_mul(v.capacity(), 8),
-        }
+        let index_bytes = match &self.ids {
+            CandidateIds::All(_) => 0,
+            CandidateIds::Narrow(v) => checked_mul(v.capacity(), 4)?,
+            CandidateIds::Wide(v) => checked_mul(v.capacity(), 8)?,
+        };
+        checked_add(index_bytes, self.resident_bytes)
     }
     // All eligible masses are positive. The first target crossing cannot need
     // more than ceil(target / min_mass) selected units.
@@ -383,7 +404,7 @@ fn sampling_budget(e: &Engine) -> usize {
     if e.unit_windows { e.event_budget } else { e.event_budget / 2 }
 }
 #[no_mangle]
-pub extern "C" fn cm_sampling_abi() -> u32 { 1 }
+pub extern "C" fn cm_sampling_abi() -> u32 { 2 }
 
 // Run the same shuffle on a small known axis at adapter admission. This
 // fails closed if the installed NumPy version changes its permutation ABI
@@ -412,6 +433,60 @@ pub unsafe extern "C" fn cm_validate_geometry(e: *const Engine, arrays: *const I
         Ok(0)
     })
 }
+// V2.1: return the compact, pool-owned candidate preparation only after
+// the entire archive has passed the original numeric validation contract.
+#[no_mangle]
+pub unsafe extern "C" fn cm_prepare_geometry(e: *const Engine, arrays: *const IntArray,
+    genome: u64, bases: *mut u64, n: usize, total: *mut u64, mask: u32) -> *mut FusedCandidates {
+    guarded(ptr::null_mut(), || {
+        let e = e.as_ref().ok_or("null engine")?;
+        let a = input(arrays, 8)?;
+        let masses = if n == 0 { &mut [] } else { output(bases, n)? };
+        let budget = sampling_budget(e);
+        let mut prepared = FusedCandidates::new(n, mask, a[7], budget)?;
+        output(total, 1)?[0] = if mask == 0 {
+            validate_geometry(a, genome, masses, budget)?
+        } else {
+            validate_geometry_and_prepare(a, genome, masses, budget, Some(&mut prepared))?
+        };
+        Ok(Box::into_raw(Box::new(prepared)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn cm_preparation_free(p: *mut FusedCandidates) {
+    if !p.is_null() { drop(Box::from_raw(p)); }
+}
+#[no_mangle]
+pub unsafe extern "C" fn cm_preparation_bytes(p: *const FusedCandidates) -> usize {
+    guarded(usize::MAX, || p.as_ref().ok_or("null geometry preparation")?.bitmap_bytes())
+}
+#[no_mangle]
+pub unsafe extern "C" fn cm_candidates_from_geometry(e: *const Engine, p: *mut FusedCandidates,
+    roles: IntArray, side: i32, target: u64) -> *mut Prepared {
+    guarded(ptr::null_mut(), || {
+        let e = e.as_ref().ok_or("null engine")?;
+        let p = p.as_mut().ok_or("null geometry preparation")?;
+        let budget = sampling_budget(e);
+        let mut candidate = p.materialize(roles, side, target, budget)?;
+        // An optional bitmap must not cost a worker slot. Once the current
+        // ordered index is materialized, drop membership if keeping it would
+        // reduce the exact sampler's admissible batch width. Later sides can
+        // still use the already-fused summaries plus the typed role scan.
+        if candidate.resident_bytes != 0 {
+            let with_cache = candidate.workers(target, budget, e.threads)?;
+            let resident = candidate.resident_bytes;
+            candidate.resident_bytes = 0;
+            if candidate.workers(target, budget, e.threads)? > with_cache {
+                p.clear_members();
+            } else {
+                candidate.resident_bytes = resident;
+            }
+        }
+        Ok(Box::into_raw(Box::new(candidate)))
+    })
+}
+// Retain the V2 entry point for isolated oracle/diagnostic tests; the V2.1
+// production adapter no longer scans masses through this path.
 #[no_mangle]
 pub unsafe extern "C" fn cm_candidates_new(e: *const Engine, bases: IntArray,
     roles: IntArray, side: i32) -> *mut Prepared {

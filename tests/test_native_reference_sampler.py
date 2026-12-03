@@ -6,6 +6,7 @@ import pytest
 
 from bin.coverage_core import BlockPool, Reference
 from bin.native_query_engine import NativeScorer, NativeError, admit
+from bin.native_reference_sampler import candidate_mask
 from bin.raw_geometry_cache import _read_cache, _write_cache, EXTRA
 from bin.raw_query_sampling import compatible_reference_ids, select_nearest_units
 
@@ -121,3 +122,79 @@ def test_empty_candidate_and_zero_copy(tmp_path):
         [(_, evidence)]=list(native.sample_reference(loaded, [(0,"read2",25,3,rng)]))
         assert not evidence.units and not evidence.available and not evidence.actual
         assert rng.bit_generator.state == before
+
+
+@pytest.mark.parametrize("role_dtype", [np.int8, np.uint8, np.int16, np.uint16,
+                                       np.int32, np.uint32, np.int64, np.uint64])
+def test_fused_candidate_membership_and_interleaved_arms(tmp_path, role_dtype):
+    pool, ref = fixture(n=129)
+    pool.unit_mate_sides = pool.unit_mate_sides.astype(role_dtype)
+    archive = tmp_path / "fused.npz"
+    _write_cache(archive, pool, ref, [])
+    cases = [("read1", 17, 3), ("read1", 41, 2), ("read2", 27, 4),
+             ("read1", 1, 0), ("all", 0, 1), ("both", 10000, 3),
+             ("read2", 1, 0), ("unpaired", 29, 1)]
+    with NativeScorer(np.arange(65), config(2), 2*len(cases)+3, tmp_path) as native:
+        mask = candidate_mask(side for side, _, _ in cases)
+        assert mask == 7
+        loaded, _, _ = _read_cache(
+            archive, ref,
+            pool_factory=lambda coordinates, metadata, genome_len:
+                native.geometry_pool(coordinates, metadata, genome_len, candidate_mask=mask))
+        # Two bitmaps, three u64 words each; no full candidate arrays retained.
+        assert loaded.preparation_bytes == 48
+        jobs, expected = [], []
+        for number, (side, target, tolerance) in enumerate(cases):
+            a, b = np.random.default_rng(401+number), np.random.default_rng(401+number)
+            draw = select_nearest_units(
+                pool, compatible_reference_ids(pool, side), a, target, tolerance)
+            jobs.append((number, side, target, tolerance, b))
+            expected.append((draw, a))
+        actual = list(native.sample_reference(loaded, jobs))
+        assert [number for number, _ in actual] == list(range(len(cases)))
+        for number, evidence in actual:
+            draw, oracle_rng = expected[number]
+            ids = draw.indices
+            assert jobs[number][4].bit_generator.state == oracle_rng.bit_generator.state
+            assert (evidence.units, evidence.actual, evidence.available) == (
+                len(ids), draw.actual_bases, draw.available_bases)
+            if len(ids):
+                assert bytes(evidence.sha256).hex() == hashlib.sha256(
+                    pool.source_unit_ids[ids].astype("<i8").tobytes()).hexdigest()
+                oracle = native.add(pool, ids)
+                assert native.stats(evidence.profile) == native.stats(oracle)
+            else:
+                assert evidence.profile == np.iinfo(np.uint64).max
+        loaded.close()
+        loaded.close()  # release is idempotent
+        assert loaded.preparation_bytes == 0
+        with pytest.raises(ValueError, match="closed"):
+            list(native.sample_reference(loaded, jobs))
+
+
+@pytest.mark.parametrize("mask,expected_bytes", [(0,0), (1,0), (2,24), (4,24), (6,48)])
+def test_only_requested_sides_are_prepared(tmp_path, mask, expected_bytes):
+    pool, ref = fixture(n=129)
+    with NativeScorer(np.arange(65), config(1), 8, tmp_path) as native:
+        loaded = native.geometry_pool(
+            (pool.starts, pool.ends, pool.indptr),
+            {name:getattr(pool,name) for name in EXTRA}, ref.length,
+            candidate_mask=mask)
+        try:
+            assert loaded.preparation_bytes == expected_bytes
+            # Full reference can still use the validated CSR independently.
+            if mask == 0:
+                assert native.stats(native.add(loaded, np.arange(len(loaded))))[0] == pool.total_bases
+            for side in ("all", "read1", "read2"):
+                rng = np.random.default_rng(401)
+                before = rng.bit_generator.state
+                job = [(0, side, 17, 3, rng)]
+                if not mask & candidate_mask([side]):
+                    with pytest.raises(NativeError, match="not requested"):
+                        list(native.sample_reference(loaded, job))
+                    assert rng.bit_generator.state == before
+                else:
+                    [(number, evidence)] = list(native.sample_reference(loaded, job))
+                    assert number == 0 and evidence.units
+        finally:
+            loaded.close()

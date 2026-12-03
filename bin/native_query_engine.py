@@ -157,8 +157,9 @@ class NativeScorer:
         if rc:
             raise _error(self.lib)
 
-    def geometry_pool(self, coordinates, metadata, genome_len):
-        return NativeReferencePool(self, coordinates, metadata, genome_len)
+    def geometry_pool(self, coordinates, metadata, genome_len, *, candidate_mask=7):
+        return NativeReferencePool(self, coordinates, metadata, genome_len,
+                                   candidate_mask=candidate_mask)
 
     def sample_reference(self, pool, jobs):
         return sample_batches(self, pool, jobs)

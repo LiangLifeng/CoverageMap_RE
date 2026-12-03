@@ -7,6 +7,7 @@ inside the Rust call. Never mutate buffers or use a generator concurrently.
 """
 import ctypes as C
 from itertools import groupby
+from weakref import finalize
 import numpy as np
 
 SIZE = C.c_size_t
@@ -16,6 +17,14 @@ EXTRA = ("source_unit_ids", "unit_read_counts", "unit_segment_counts",
          "unit_fragment_ids", "unit_mate_sides")
 COORDS = ("starts", "ends", "indptr")
 SIDES = {"both": 0, "unpaired": 0, "all": 0, "read1": 1, "read2": 2}
+
+
+def candidate_mask(sides):
+    """Prepare only the arms assigned to this reference; aliases share bit 0."""
+    mask = 0
+    for side in sides:
+        mask |= 1 << SIDES[side]
+    return mask
 
 
 class IntArray(C.Structure):
@@ -60,6 +69,10 @@ def bind_sampling(lib):
         "cm_permutation_probe": (C.c_int, [Job, SIZE, U64]),
         "cm_validate_geometry": (C.c_int, [HANDLE, C.POINTER(IntArray), C.c_uint64, U64, SIZE, U64]),
         "cm_candidates_new": (HANDLE, [HANDLE, IntArray, IntArray, C.c_int32]),
+        "cm_prepare_geometry": (HANDLE, [HANDLE, C.POINTER(IntArray), C.c_uint64, U64, SIZE, U64, C.c_uint32]),
+        "cm_preparation_free": (None, [HANDLE]),
+        "cm_preparation_bytes": (SIZE, [HANDLE]),
+        "cm_candidates_from_geometry": (HANDLE, [HANDLE, HANDLE, IntArray, C.c_int32, C.c_uint64]),
         "cm_candidates_free": (None, [HANDLE]),
         "cm_sampling_workers": (SIZE, [HANDLE, HANDLE, C.c_uint64]),
         "cm_sample_profiles": (C.c_int, [HANDLE, HANDLE, C.POINTER(IntArray),
@@ -68,7 +81,7 @@ def bind_sampling(lib):
     for name, (restype, argtypes) in signatures.items():
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = restype, argtypes
-    if lib.cm_sampling_abi() != 1:
+    if lib.cm_sampling_abi() != 2:
         raise ValueError("Unsupported native reference sampling ABI")
     # Admission must prove exact order AND RNG-state compatibility on the
     # actual installed NumPy, rather than trusting its version number.
@@ -107,7 +120,9 @@ class NativeReferencePool:
     The underlying NPZ schema and archive reader remain unchanged. Keep the
     decoded arrays alive through scoring, and do not copy 64-bit coordinates.
     """
-    def __init__(self, scorer, coordinates, metadata, genome_len):
+    def __init__(self, scorer, coordinates, metadata, genome_len, *, candidate_mask=7):
+        if not isinstance(candidate_mask, (int, np.integer)) or not 0 <= candidate_mask <= 7:
+            raise ValueError("Invalid candidate side mask")
         self.genome_len = int(genome_len)
         for name, value in zip(COORDS, coordinates, strict=True):
             setattr(self, name, _integer(value))
@@ -119,10 +134,16 @@ class NativeReferencePool:
         original = tuple(getattr(self, name) for name in (*COORDS, *EXTRA))
         views = (IntArray * 8)(*(IntArray.from_array(a) for a in original))
         total = C.c_uint64()
-        # The native loader validates all rows, including unselected ones.
-        scorer._check(scorer.lib.cm_validate_geometry(
+        # Validate every row, derive its mass and prepare all requested mate
+        # summaries/membership in one pass. No change to archive contents.
+        self._preparation = scorer.lib.cm_prepare_geometry(
             scorer.handle, views, self.genome_len, self.unit_bases.ctypes.data_as(U64),
-            len(self.unit_bases), C.byref(total)))
+            len(self.unit_bases), C.byref(total), int(candidate_mask))
+        if not self._preparation:
+            scorer._check(-1)
+        self._release_preparation = finalize(
+            self, scorer.lib.cm_preparation_free, self._preparation)
+        self._preparation_scorer = scorer
         self.total_bases = total.value
         self._native_geometry = tuple(u64_geometry(a) for a in original[:3])
         self._sample_buffers = (*self._native_geometry, *original[3:], self.unit_bases)
@@ -133,6 +154,18 @@ class NativeReferencePool:
     def __len__(self):
         return len(self.unit_bases)
 
+    def close(self):
+        """Release per-reference native membership as soon as its draws finish."""
+        self._release_preparation()
+        self._preparation = None
+
+    @property
+    def preparation_bytes(self):
+        """Native retained bitmap capacity; excludes existing NPZ arrays."""
+        if not self._release_preparation.alive:
+            return 0
+        return self._preparation_scorer.lib.cm_preparation_bytes(self._preparation)
+
     @property
     def nbytes(self):
         return sum(a.nbytes for a in self._sample_buffers)
@@ -142,15 +175,22 @@ def sample_batches(scorer, pool, jobs):
     """Yield (draw_id, Evidence) in input order, with bounded Rust concurrency.
 
     jobs: (draw_id, mate_side, target_bases, tolerance_bp, Generator).
-    Consecutive arms share the same candidate handle. The handle and temporary
-    arrays are released before the next arm/reference; failures propagate as
-    native infrastructure errors, never as successful biological negatives.
+    Consecutive jobs with the same candidate side share one ordered index,
+    including varying target/tolerance. Geometry validation has already
+    computed all requested summaries; only set-bit enumeration (or the
+    low-memory role-only fallback) remains. Keep one active candidate handle.
     """
-    for (side, target, tolerance), group in groupby(jobs, key=lambda j: j[1:4]):
+    if pool._preparation_scorer is not scorer or not pool._release_preparation.alive:
+        raise ValueError("Native reference preparation is closed or belongs to another scorer")
+    for side, group in groupby(jobs, key=lambda j: SIDES[j[1]]):
         group = list(group)
-        handle = scorer.lib.cm_candidates_new(
-            scorer.handle, IntArray.from_array(pool.unit_bases),
-            IntArray.from_array(pool.unit_mate_sides), SIDES[side])
+        maximum = np.iinfo(np.int64).max
+        if any(not (0 <= j[2] <= maximum and 0 <= j[3] <= maximum) for j in group):
+            raise ValueError("Invalid native target/tolerance")
+        target = max(j[2] for j in group)
+        handle = scorer.lib.cm_candidates_from_geometry(
+            scorer.handle, pool._preparation, IntArray.from_array(pool.unit_mate_sides),
+            side, target)
         if not handle:
             scorer._check(-1)
         try:
@@ -162,7 +202,7 @@ def sample_batches(scorer, pool, jobs):
                 # Retain each Generator (and cached ctypes interface) in batch
                 # until the Rust call returns after all workers have joined.
                 requests = (Job * len(batch))(
-                    *(Job.from_generator(j[4], target, tolerance) for j in batch))
+                    *(Job.from_generator(j[4], j[2], j[3]) for j in batch))
                 results = (Evidence * len(batch))()
                 scorer._check(scorer.lib.cm_sample_profiles(
                     scorer.handle, handle, pool._sample_arrays, requests,

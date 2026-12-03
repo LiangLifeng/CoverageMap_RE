@@ -34,6 +34,7 @@ from bin.query_decision_methods import parse_methods, validate_options, COLUMNS 
 from bin.query_manifest import DISTRIBUTION_COLUMNS
 from bin.raw_query_outputs import legacy_outputs, unscored_outputs, read_rows
 from bin.native_query_engine import NativeScorer, NativeError, admit as admit_native
+from bin.native_reference_sampler import candidate_mask
 from bin.raw_reference_geometry import ReferenceBundle, contract as geometry_contract, load_reference
 from bin.coverage_core import reference_from_layout
 
@@ -442,9 +443,10 @@ def _calculate(spec, output, resources, *, extractor):
                     strict_reference=strict, m5_policy=config.get("m5_policy", "strict"))
     cache_dir = config.get("geometry_cache_dir") if strict and not native_mode else None
 
-    def reference_pool(ref):
+    def reference_pool(ref, mask=0):
         if native_mode:
-            return load_reference(ref, layout, pool_factory=native.geometry_pool)
+            return load_reference(ref, layout, pool_factory=lambda coordinates, metadata, genome_len:
+                                  native.geometry_pool(coordinates, metadata, genome_len, candidate_mask=mask))
         return cached_extract(ref["CramFilePath"], layout, extractor, cache_dir=cache_dir, **policies)
 
     stage_event("query_decode")
@@ -629,7 +631,10 @@ def _calculate(spec, output, resources, *, extractor):
                 raise ValueError(spec["reference_errors"][str(refid)])
             if os.path.samefile(query["CramPath"], ref["CramFilePath"]):
                 raise ValueError("Reference aliases query source")
-            pool, layout, omitted, cache_hit = reference_pool(ref)
+            native_sampled = (native_mode and sampled_references
+                              and all(draw_arms[number] is not None for number in slots))
+            mask = candidate_mask(draw_arms[number].mate_side for number in slots) if native_sampled else 0
+            pool, layout, omitted, cache_hit = reference_pool(ref, mask)
             record_m5("reference", refid, ref["CramFilePath"], pool, cache_hit)
             audit["decode_attempts"] = int(not cache_hit)
             summary["decoded_reference_files"] += int(not cache_hit)
@@ -649,8 +654,6 @@ def _calculate(spec, output, resources, *, extractor):
                 audit["full_coverage_calculations"] = 1
                 audit["query_similarity_calculations"] = 1
 
-            native_sampled = (native_mode and sampled_references
-                              and all(draw_arms[number] is not None for number in slots))
             if native_sampled:
                 # A reference group is already ordered by the frozen draw IDs.
                 # Each job receives its original independent NumPy PCG64 state.
@@ -768,6 +771,8 @@ def _calculate(spec, output, resources, *, extractor):
                 draws[number].update(status="ERROR", error=str(error))
         finally:
             candidate_cache.clear()
+            if native_mode and pool is not None:
+                pool.close()
             pool = None
         decode_records.append(audit)
     check_stamps(spec)
