@@ -1,5 +1,23 @@
 //! Exact integer geometry and bounded-scratch scoring. No third-party Rust crates.
 //! Linux C ABI 1, with a separately versioned native reference sampling extension.
+#[cfg(feature = "kernel-timing")]
+mod kernel_timing;
+
+macro_rules! kernel_timed {
+    ($phase:ident, $work:expr) => {{
+        #[cfg(feature = "kernel-timing")]
+        let _timer = crate::kernel_timing::Timer::start(crate::kernel_timing::Phase::$phase);
+        $work
+    }};
+}
+
+macro_rules! kernel_buffer {
+    ($phase:ident, $buffer:expr, $allocated:expr) => {
+        #[cfg(feature = "kernel-timing")]
+        crate::kernel_timing::buffer(crate::kernel_timing::Phase::$phase, &$buffer, $allocated);
+    };
+}
+
 mod reference_sampling;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -175,7 +193,9 @@ impl Engine {
         let w = self.w();
         let g = self.edges[w];
         let mut mass = vec![0u64; w];
+        kernel_buffer!(ProfileMassBuffer, mass, true);
         let mut breadth = if self.unit_windows { Vec::new() } else { vec![0u64; w] };
+        kernel_buffer!(ProfileBreadthBuffer, breadth, true);
         let mut event_count = 0usize;
         // Validate the selected CSR rows and reserve only their events, not all reference blocks.
         // The caller guarantees unique sampling IDs (frozen NumPy sampling contract).
@@ -189,6 +209,7 @@ impl Engine {
         let mut expected = 0u64;
         if self.unit_windows {
             let mut diff = vec![0i64; w+1];
+            kernel_buffer!(ProfileDepthBuffer, diff, true);
             for &id in ids {
                 let i = id as usize;
                 for k in indptr[i] as usize..indptr[i+1] as usize {
@@ -275,8 +296,8 @@ impl Engine {
         let offset=self.written;
         let end=offset.checked_add(bytes).ok_or("scratch offset overflow")?;
         if end>self.disk_limit { return Err("native compact profile spool exceeds scratch budget".into()); }
-        io(self.file.seek(SeekFrom::Start(offset)))?;
-        {
+        kernel_timed!(ProfileSpool, {
+            io(self.file.seek(SeekFrom::Start(offset)))?;
             let mut writer=BufWriter::with_capacity(256*1024,&mut self.file);
             let mut buffer=Vec::with_capacity(65536*width);
             for block in mass.chunks(65536) {
@@ -290,7 +311,7 @@ impl Engine {
                 io(writer.write_all(&buffer))?;
             }
             io(writer.flush())?;
-        }
+        });
         self.written=end;
         let id=self.profiles.len();
         self.profiles.push(Profile{offset,width,sum,sq,covered,bits,counts});
