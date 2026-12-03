@@ -22,7 +22,8 @@ import numpy as np
 from bin.coverage_core import canonical_reference, read_reference_index, read_reference, window_sums, covered_sums, select_units
 from bin.indexed_reference_metrics import bind_metrics, capacities as indexed_capacities
 from bin.raw_query_sampling import (query_arms, compatible_reference_ids, select_nearest_units,
-                                    high_depth_options, sample_high_query)
+                                    high_depth_options, sample_high_query,
+                                    prepare_reference_units, select_prepared_units)
 from bin.raw_geometry_cache import cached_extract
 from bin.raw_reference_replacement import resolve_reference_choices, InsufficientReferenceCapacity
 from bin.gcf_windows import GCF_CONCAT, edges_for, coordinate_rows, COORDINATE_COLUMNS
@@ -620,6 +621,7 @@ def _calculate(spec, output, resources, *, extractor):
     decode_records = []
     for refid, slots in groups.items():
         ref, pool = references[refid], None
+        candidate_cache = {}
         audit = dict(reference_id=refid, path=ref["CramFilePath"], draw_slots=slots,
                      decode_attempts=0, full_coverage_calculations=0, query_similarity_calculations=0)
         try:
@@ -653,9 +655,10 @@ def _calculate(spec, output, resources, *, extractor):
                     generator, _ = rng(config["seed"], qid, query["Sample"], query["GCFID"], "read-units", number)
                     arm = draw_arms[number]
                     if arm is not None:
-                        eligible = compatible_reference_ids(pool, arm.mate_side)
-                        selected = select_nearest_units(
-                            pool, eligible, generator, arm.target_bases,
+                        if arm.mate_side not in candidate_cache:
+                            candidate_cache[arm.mate_side] = prepare_reference_units(pool, arm.mate_side)
+                        selected = select_prepared_units(
+                            pool, candidate_cache[arm.mate_side], generator, arm.target_bases,
                             config.get("sampling_tolerance_bp", 150))
                         ids = selected.indices
                         draw.update(sampling_status=selected.sampling_status,
@@ -719,6 +722,7 @@ def _calculate(spec, output, resources, *, extractor):
             for number in slots:
                 draws[number].update(status="ERROR", error=str(error))
         finally:
+            candidate_cache.clear()
             pool = None
         decode_records.append(audit)
     check_stamps(spec)

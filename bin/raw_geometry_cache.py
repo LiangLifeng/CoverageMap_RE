@@ -32,20 +32,30 @@ def geometry_key(path, reference, policies):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
+def _source_ids_unique(ids):
+    """Fast path for sorted integer IDs; preserve unordered legacy caches."""
+    if ids.size <= 1 or not np.any(ids[1:] <= ids[:-1]):
+        return True
+    return np.unique(ids).size == ids.size
+
+
 def _read_cache(path, reference):
     with np.load(path, allow_pickle=False) as data:
         info = json.loads(str(data["metadata"].item()))
         if info["schema"] != CACHE_SCHEMA or info["genome_len"] != reference.length:
             raise ValueError("Stale geometry cache")
-        pool = BlockPool(data["starts"].copy(), data["ends"].copy(),
-                         data["indptr"].copy(), reference.length)
+        # Each NPZ member is independently materialized by np.load; these
+        # arrays remain valid after the archive closes. BlockPool retains
+        # coordinate arrays read-only, and EXTRA arrays remain writable.
+        pool = BlockPool(data["starts"], data["ends"],
+                         data["indptr"], reference.length)
         for field in EXTRA:
-            setattr(pool, field, data[field].copy())
+            setattr(pool, field, data[field])
         if any(getattr(pool, field).ndim != 1 or
                getattr(pool, field).dtype.kind not in 'iu' or
                len(getattr(pool, field)) != len(pool) for field in EXTRA):
             raise ValueError("Incomplete geometry cache")
-        if (len(np.unique(pool.source_unit_ids)) != len(pool) or
+        if (not _source_ids_unique(pool.source_unit_ids) or
                 np.any(pool.source_unit_ids < 0) or np.any(pool.unit_fragment_ids < 0) or
                 np.any(pool.unit_read_counts < 1) or
                 np.any(pool.unit_segment_counts < pool.unit_read_counts) or
