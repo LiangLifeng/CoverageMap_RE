@@ -7,6 +7,9 @@ rust-version = "1.70"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+kernel-timing = []
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

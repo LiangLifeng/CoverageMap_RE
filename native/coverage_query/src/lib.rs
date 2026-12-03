@@ -1,5 +1,23 @@
 //! Exact integer geometry and bounded-scratch scoring. No third-party Rust crates.
 //! Linux C ABI 1, with a separately versioned native reference sampling extension.
+#[cfg(feature = "kernel-timing")]
+mod kernel_timing;
+
+macro_rules! kernel_timed {
+    ($phase:ident, $work:expr) => {{
+        #[cfg(feature = "kernel-timing")]
+        let _timer = crate::kernel_timing::Timer::start(crate::kernel_timing::Phase::$phase);
+        $work
+    }};
+}
+
+macro_rules! kernel_buffer {
+    ($phase:ident, $buffer:expr, $allocated:expr) => {
+        #[cfg(feature = "kernel-timing")]
+        crate::kernel_timing::buffer(crate::kernel_timing::Phase::$phase, &$buffer, $allocated);
+    };
+}
+
 mod reference_sampling;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -132,6 +150,15 @@ struct Engine {
     finished: bool,
     blas: Option<Blas>,
 }
+
+fn selected_blocks(indptr: &[u64], blocks: usize, id: u64) -> Result<std::ops::Range<usize>> {
+    let i = usize::try_from(id).map_err(|_| "unit index overflow")?;
+    if i >= indptr.len()-1 || indptr[i]>=indptr[i+1] || indptr[i+1]>blocks as u64 {
+        return Err("invalid selected unit pointer".into());
+    }
+    Ok(indptr[i] as usize..indptr[i+1] as usize)
+}
+
 impl Engine {
     fn new(edges: &[u64], taus: &[f64], cap: usize, memory_mib: usize,
            scratch_mib: usize, threads: usize, spool: &str, blas: &str) -> Result<Self> {
@@ -175,23 +202,17 @@ impl Engine {
         let w = self.w();
         let g = self.edges[w];
         let mut mass = vec![0u64; w];
-        let mut breadth = if self.unit_windows { Vec::new() } else { vec![0u64; w] };
-        let mut event_count = 0usize;
-        // Validate the selected CSR rows and reserve only their events, not all reference blocks.
-        // The caller guarantees unique sampling IDs (frozen NumPy sampling contract).
-        for &id in ids {
-            let i = usize::try_from(id).map_err(|_| "unit index overflow")?;
-            if i >= indptr.len()-1 || indptr[i]>=indptr[i+1] || indptr[i+1]>starts.len() as u64 {
-                return Err("invalid selected unit pointer".into());
-            }
-            event_count = checked_add(event_count, (indptr[i+1]-indptr[i]) as usize)?;
-        }
+        kernel_buffer!(ProfileMassBuffer, mass, true);
+        let words=(w+63)/64;
+        let mut bits=vec![vec![0u64; words]; self.taus.len()];
+        let mut counts=vec![0u64; self.taus.len()];
+        let (mut sum,mut sq,mut covered,mut max)=(0u64,0u128,0u64,0u64);
         let mut expected = 0u64;
         if self.unit_windows {
             let mut diff = vec![0i64; w+1];
+            kernel_buffer!(ProfileDepthBuffer, diff, true);
             for &id in ids {
-                let i = id as usize;
-                for k in indptr[i] as usize..indptr[i+1] as usize {
+                for k in selected_blocks(indptr, starts.len(), id)? {
                     let (a,b) = (starts[k],ends[k]);
                     if a>=b || b>g { return Err("invalid selected interval".into()); }
                     expected = expected.checked_add(b-a).ok_or("aligned mass overflow")?;
@@ -199,14 +220,36 @@ impl Engine {
                     diff[b as usize] = diff[b as usize].checked_sub(1).ok_or("depth overflow")?;
                 }
             }
+            // For a one-base window every positive depth meets every admitted
+            // breadth threshold. Form the occupancy bits and exact moments
+            // while writing the depths that will be spooled for Gram scoring.
             let mut depth = 0i64;
-            for i in 0..w {
-                depth = depth.checked_add(diff[i]).ok_or("depth overflow")?;
-                if depth<0 { return Err("negative sweep depth".into()); }
-                mass[i] = depth as u64;
+            for ((values, changes), occupied) in mass.chunks_mut(64).zip(diff[..w].chunks(64))
+                .zip(bits[0].iter_mut())
+            {
+                let mut word = 0u64;
+                for (bit, (value, &change)) in values.iter_mut().zip(changes).enumerate() {
+                    depth = depth.checked_add(change).ok_or("depth overflow")?;
+                    if depth < 0 { return Err("negative sweep depth".into()); }
+                    let d = depth as u64;
+                    *value = d;
+                    sum = sum.checked_add(d).ok_or("aligned mass overflow")?;
+                    sq = sq.checked_add((d as u128) * (d as u128)).ok_or("square sum overflow")?;
+                    max = max.max(d);
+                    word |= u64::from(d > 0) << bit;
+                }
+                *occupied = word;
+                covered += u64::from(word.count_ones());
             }
+            counts[0] = covered;
             if depth.checked_add(diff[w]) != Some(0) { return Err("unbalanced events".into()); }
         } else {
+            let mut breadth = vec![0u64; w];
+            kernel_buffer!(ProfileBreadthBuffer, breadth, true);
+            let mut event_count = 0usize;
+            for &id in ids {
+                event_count = checked_add(event_count, selected_blocks(indptr, starts.len(), id)?.len())?;
+            }
             let n = checked_mul(event_count, 2)?;
             if checked_mul(n, std::mem::size_of::<(u64,i64)>())? > self.event_budget {
                 return Err("selected interval events exceed native memory budget".into());
@@ -245,23 +288,19 @@ impl Engine {
                 previous=pos;
             }
             if depth!=0 { return Err("unbalanced events".into()); }
-        }
-        let words=(w+63)/64;
-        let mut bits=vec![vec![0u64; words]; self.taus.len()];
-        let mut counts=vec![0u64; self.taus.len()];
-        let (mut sum,mut sq,mut covered,mut max)=(0u64,0u128,0u64,0u64);
-        for (i,&value) in mass.iter().enumerate() {
-            sum=sum.checked_add(value).ok_or("aligned mass overflow")?;
-            sq=sq.checked_add((value as u128)*(value as u128)).ok_or("square sum overflow")?;
-            max=max.max(value);
-            let b=if self.unit_windows { if value>0 { 1 } else { 0 } } else { breadth[i] };
-            covered=covered.checked_add(b).ok_or("breadth overflow")?;
-            let width=self.edges[i+1]-self.edges[i];
-            if b>width { return Err("breadth exceeds window".into()); }
-            for (k,&tau) in self.taus.iter().enumerate() {
-                if (tau==0.0 && b>0) || (tau>0.0 && b as f64 / width as f64 >= tau) {
-                    bits[k][i/64] |= 1u64 << (i%64);
-                    counts[k]+=1;
+            for (i,&value) in mass.iter().enumerate() {
+                sum=sum.checked_add(value).ok_or("aligned mass overflow")?;
+                sq=sq.checked_add((value as u128)*(value as u128)).ok_or("square sum overflow")?;
+                max=max.max(value);
+                let b=breadth[i];
+                covered=covered.checked_add(b).ok_or("breadth overflow")?;
+                let width=self.edges[i+1]-self.edges[i];
+                if b>width { return Err("breadth exceeds window".into()); }
+                for (k,&tau) in self.taus.iter().enumerate() {
+                    if (tau==0.0 && b>0) || (tau>0.0 && b as f64 / width as f64 >= tau) {
+                        bits[k][i/64] |= 1u64 << (i%64);
+                        counts[k]+=1;
+                    }
                 }
             }
         }
@@ -275,8 +314,8 @@ impl Engine {
         let offset=self.written;
         let end=offset.checked_add(bytes).ok_or("scratch offset overflow")?;
         if end>self.disk_limit { return Err("native compact profile spool exceeds scratch budget".into()); }
-        io(self.file.seek(SeekFrom::Start(offset)))?;
-        {
+        kernel_timed!(ProfileSpool, {
+            io(self.file.seek(SeekFrom::Start(offset)))?;
             let mut writer=BufWriter::with_capacity(256*1024,&mut self.file);
             let mut buffer=Vec::with_capacity(65536*width);
             for block in mass.chunks(65536) {
@@ -290,7 +329,7 @@ impl Engine {
                 io(writer.write_all(&buffer))?;
             }
             io(writer.flush())?;
-        }
+        });
         self.written=end;
         let id=self.profiles.len();
         self.profiles.push(Profile{offset,width,sum,sq,covered,bits,counts});
@@ -520,6 +559,25 @@ mod tests {
         assert!((r[0]-(aa+s.pearson)/2.0).abs()<1e-14);
         assert!((r[1]-s.pearson).abs()<1e-14);
         drop(e);std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn unit_profile_fuses_depth_and_occupancy_across_words() {
+        let edges: Vec<_> = (0..=129).collect();
+        let (mut e, path) = fixture(&edges, 3, "unit_words");
+        let id = e.add(&[62, 126, 63], &[66, 129, 65], &[0, 2, 3], &[1, 0]).unwrap();
+        let profile = &e.profiles[id];
+        assert_eq!((profile.sum, profile.sq, profile.covered), (9, 13, 7));
+        assert_eq!(profile.counts, [7]);
+        assert_eq!(profile.bits, [vec![3 << 62, 3 | (3 << 62), 1]]);
+        let mut row = [0.0; 129];
+        Engine::read_row(&mut e.file, profile, 0, &mut row, &mut Vec::new()).unwrap();
+        let expected: Vec<_> = (0..129).map(|base| {
+            let depth = [(62..66), (126..129), (63..65)].iter().filter(|r| r.contains(&base)).count();
+            depth as f64
+        }).collect();
+        assert_eq!(row.as_slice(), expected.as_slice());
+        drop(e);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn uneven_bins_and_exact_breadth() {

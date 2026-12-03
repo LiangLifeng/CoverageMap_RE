@@ -230,28 +230,6 @@ impl Job {
         }
         Ok(())
     }
-    #[inline]
-    fn interval(self, max: u64) -> u64 {
-        // NumPy random_interval: descending Fisher-Yates, masked rejection;
-        // use the original bit-generator C functions, not a new RNG/seed.
-        if max == 0 { return 0; }
-        let mask = u64::MAX >> max.leading_zeros();
-        unsafe {
-            if max <= u32::MAX as u64 {
-                let next: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(self.next32);
-                loop {
-                    let value = u64::from(next(self.state as *mut c_void)) & mask;
-                    if value <= max { return value; }
-                }
-            } else {
-                let next: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(self.next64);
-                loop {
-                    let value = next(self.state as *mut c_void) & mask;
-                    if value <= max { return value; }
-                }
-            }
-        }
-    }
 }
 
 #[repr(C)]
@@ -271,38 +249,70 @@ struct Draw {
     ids: Vec<u64>,
     evidence: Evidence,
 }
+#[inline]
+fn shuffle_range<T>(order: &mut [T], mut last: usize, stop: usize, mut next: impl FnMut() -> u64) {
+    // NumPy's random_interval mask is constant between powers of two. Keep
+    // every descending swap and retry, including the original RNG calls.
+    while last > stop {
+        let mask = u64::MAX >> (last as u64).leading_zeros();
+        let floor = stop.max((mask >> 1) as usize);
+        for i in (floor + 1..=last).rev() {
+            let j = loop {
+                let index = (next() & mask) as usize;
+                if index <= i { break index; }
+            };
+            order.swap(i, j);
+        }
+        last = floor;
+    }
+}
+
 fn shuffle<T>(order: &mut [T], job: Job) {
-    for i in (1..order.len()).rev() {
-        let j = job.interval(i as u64) as usize;
-        order.swap(i, j);
+    let last = order.len().saturating_sub(1);
+    if last == 0 { return; }
+    let u32_last = u32::MAX as usize;
+    let state = job.state as *mut c_void;
+    // NumPy chooses the callback by the interval bound, independent of the
+    // stored index type. The FFI entry points validate the borrowed PCG64 job.
+    unsafe {
+        if last > u32_last {
+            let next: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(job.next64);
+            shuffle_range(order, last, u32_last, || next(state));
+        }
+        let next: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(job.next32);
+        shuffle_range(order, last.min(u32_last), 0, || u64::from(next(state)));
     }
 }
 
 fn sample_order<T: Copy + Into<u64>>(mut order: Vec<T>, bases: IntArray,
                                      job: Job, bound: usize) -> Result<(Vec<u64>, u64)> {
-    shuffle(&mut order, job);
-    let mut selected = reserve(bound)?;
-    let mut actual = 0u64;
-    for item in order {
-        let id = item.into();
-        let mass = bases.get(usize::try_from(id).map_err(|_| "unit index overflow")?)?;
-        let after = actual.checked_add(mass).ok_or("draw mass overflow")?;
-        if after >= job.target {
-            // Never select an empty prefix; ties favor the shorter prefix.
-            if selected.is_empty() || job.target - actual > after - job.target {
-                selected.push(id);
-                actual = after;
+    kernel_timed!(Shuffle, shuffle(&mut order, job));
+    kernel_timed!(NearestPrefix, {
+        let mut selected = reserve(bound)?;
+        kernel_buffer!(SelectedIdsBuffer, selected, true);
+        let mut actual = 0u64;
+        for item in order {
+            let id = item.into();
+            let mass = bases.get(usize::try_from(id).map_err(|_| "unit index overflow")?)?;
+            let after = actual.checked_add(mass).ok_or("draw mass overflow")?;
+            if after >= job.target {
+                // Never select an empty prefix; ties favor the shorter prefix.
+                if selected.is_empty() || job.target - actual > after - job.target {
+                    selected.push(id);
+                    actual = after;
+                }
+                break;
             }
-            break;
+            selected.push(id);
+            actual = after;
         }
-        selected.push(id);
-        actual = after;
-    }
-    Ok((selected, actual))
+        Ok((selected, actual))
+    })
 }
 fn clone_ids<T: Copy>(values: &[T]) -> Result<Vec<T>> {
-    let mut v = reserve(values.len())?;
-    v.extend_from_slice(values);
+    let mut v = kernel_timed!(PermutationAllocation, reserve(values.len()))?;
+    kernel_buffer!(PermutationBuffer, v, true);
+    kernel_timed!(PermutationInitialization, v.extend_from_slice(values));
     Ok(v)
 }
 fn sample(c: &Prepared, a: &[IntArray], job: Job) -> Result<Draw> {
@@ -314,13 +324,15 @@ fn sample(c: &Prepared, a: &[IntArray], job: Job) -> Result<Draw> {
     let bound = c.prefix_bound(job.target);
     let (ids, actual) = match &c.ids {
         CandidateIds::All(n) if narrow(*n) => {
-            let mut order = reserve(*n)?;
-            order.extend((0..*n).map(|i| i as u32));
+            let mut order = kernel_timed!(PermutationAllocation, reserve(*n))?;
+            kernel_buffer!(PermutationBuffer, order, true);
+            kernel_timed!(PermutationInitialization, order.extend((0..*n).map(|i| i as u32)));
             sample_order(order, a[8], job, bound)?
         }
         CandidateIds::All(n) => {
-            let mut order = reserve(*n)?;
-            order.extend((0..*n).map(|i| i as u64));
+            let mut order = kernel_timed!(PermutationAllocation, reserve(*n))?;
+            kernel_buffer!(PermutationBuffer, order, true);
+            kernel_timed!(PermutationInitialization, order.extend((0..*n).map(|i| i as u64)));
             sample_order(order, a[8], job, bound)?
         }
         CandidateIds::Narrow(v) => sample_order(clone_ids(v)?, a[8], job, bound)?,
@@ -329,19 +341,25 @@ fn sample(c: &Prepared, a: &[IntArray], job: Job) -> Result<Draw> {
     evidence.units = ids.len() as u64;
     evidence.actual = actual;
     evidence.available = c.available;
-    let mut fragments = reserve(ids.len())?;
-    for &id in &ids {
-        let i = usize::try_from(id).map_err(|_| "unit index overflow")?;
-        evidence.reads = evidence.reads.checked_add(a[4].get(i)?).ok_or("read count overflow")?;
-        evidence.segments = evidence.segments.checked_add(a[5].get(i)?).ok_or("segment count overflow")?;
-        evidence.blocks = evidence.blocks.checked_add(a[2].get(i+1)?.checked_sub(a[2].get(i)?)
-            .ok_or("invalid unit pointer")?).ok_or("block count overflow")?;
-        fragments.push(a[6].get(i)?);
-    }
-    fragments.sort_unstable();
-    fragments.dedup();
+    let mut fragments = kernel_timed!(EvidenceAggregation, {
+        let mut fragments = reserve(ids.len())?;
+        kernel_buffer!(FragmentIdsBuffer, fragments, true);
+        for &id in &ids {
+            let i = usize::try_from(id).map_err(|_| "unit index overflow")?;
+            evidence.reads = evidence.reads.checked_add(a[4].get(i)?).ok_or("read count overflow")?;
+            evidence.segments = evidence.segments.checked_add(a[5].get(i)?).ok_or("segment count overflow")?;
+            evidence.blocks = evidence.blocks.checked_add(a[2].get(i+1)?.checked_sub(a[2].get(i)?)
+                .ok_or("invalid unit pointer")?).ok_or("block count overflow")?;
+            fragments.push(a[6].get(i)?);
+        }
+        fragments
+    });
+    kernel_timed!(FragmentDeduplication, {
+        fragments.sort_unstable();
+        fragments.dedup();
+    });
     evidence.fragments = fragments.len() as u64;
-    evidence.sha256 = sha256_ids(a[3], &ids)?;
+    evidence.sha256 = kernel_timed!(SelectedIdSha256, sha256_ids(a[3], &ids))?;
     Ok(Draw { ids, evidence })
 }
 
@@ -510,6 +528,8 @@ pub unsafe extern "C" fn cm_sampling_workers(e: *const Engine, c: *const Prepare
 pub unsafe extern "C" fn cm_sample_profiles(e: *mut Engine, c: *const Prepared,
     arrays: *const IntArray, jobs: *const Job, n: usize, results: *mut Evidence) -> i32 {
     guarded(-1, || {
+        #[cfg(feature = "kernel-timing")]
+        let _batch_timer = super::kernel_timing::Timer::start(super::kernel_timing::Phase::SamplingBatch);
         let e=e.as_mut().ok_or("null engine")?;
         let c=c.as_ref().ok_or("null candidates")?;
         let a=input(arrays, 9)?;
@@ -533,24 +553,26 @@ pub unsafe extern "C" fn cm_sample_profiles(e: *mut Engine, c: *const Prepared,
         // All RNG states are independent and owned by the caller. Worker
         // results are joined in input order, then the existing scorer is
         // mutated only by the calling thread. No concurrent spool writes.
-        let draws = if n == 1 {
+        let draws = kernel_timed!(WorkerPhase, if n == 1 {
             vec![sample(c,a,jobs[0])?]
         } else {
             thread::scope(|scope| -> Result<Vec<Draw>> {
-                let handles: Vec<_> = jobs.iter().copied().map(|j|
-                    scope.spawn(move || sample(c,a,j))).collect();
-                let mut draws=Vec::with_capacity(n);
-                for h in handles { draws.push(h.join().map_err(|_| "native sampling worker panic")??); }
-                Ok(draws)
+                let handles: Vec<_> = kernel_timed!(ThreadSpawn, jobs.iter().copied().map(|j|
+                    scope.spawn(move || sample(c,a,j))).collect());
+                kernel_timed!(ThreadJoin, {
+                    let mut draws=Vec::with_capacity(n);
+                    for h in handles { draws.push(h.join().map_err(|_| "native sampling worker panic")??); }
+                    Ok(draws)
+                })
             })?
-        };
+        });
         let old=e.event_budget;
         if !e.unit_windows { e.event_budget=old/2; }
         let result = (|| -> Result<()> {
             let out=output(results,n)?;
             for (i,mut draw) in draws.into_iter().enumerate() {
                 if !draw.ids.is_empty() {
-                    let p=e.add(starts,ends,indptr,&draw.ids)?;
+                    let p=kernel_timed!(EngineAdd, e.add(starts,ends,indptr,&draw.ids))?;
                     if e.profiles[p].sum != draw.evidence.actual {
                         return Err("native draw/profile aligned mass mismatch".into());
                     }

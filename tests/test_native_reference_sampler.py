@@ -1,4 +1,5 @@
 """Exact reference sampler V2: NPZ, PCG64 state, evidence and profiles."""
+import ctypes as C
 import hashlib
 import os
 import numpy as np
@@ -6,7 +7,7 @@ import pytest
 
 from bin.coverage_core import BlockPool, Reference
 from bin.native_query_engine import NativeScorer, NativeError, admit
-from bin.native_reference_sampler import candidate_mask
+from bin.native_reference_sampler import Job, U64, bind_sampling, candidate_mask
 from bin.raw_geometry_cache import _read_cache, _write_cache, EXTRA
 from bin.raw_query_sampling import compatible_reference_ids, select_nearest_units
 
@@ -34,6 +35,23 @@ def fixture(dtype=np.int64, n=307):
     pool.sampling_unit = "read"
     ref = Reference(("chr1",), (64,), ("a"*32,))
     return pool, ref
+
+
+def test_shuffle_mask_boundaries_with_cached_pcg64_word():
+    lib = C.CDLL(LIB)
+    bind_sampling(lib)
+    for n in (31, 32, 33, 63, 64, 65, 511, 512, 513, 65535, 65536):
+        expected_rng = np.random.default_rng(401)
+        native_rng = np.random.default_rng(401)
+        assert expected_rng.integers(0, 2**32, dtype=np.uint32) == native_rng.integers(
+            0, 2**32, dtype=np.uint32)
+        assert native_rng.bit_generator.state["has_uint32"] == 1
+        expected = expected_rng.permutation(np.arange(n, dtype=np.intp))
+        order = np.empty(n, dtype=np.uint64)
+        assert lib.cm_permutation_probe(Job.from_generator(native_rng, 1, 0), n,
+                                        order.ctypes.data_as(U64)) == 0
+        np.testing.assert_array_equal(order, expected)
+        assert native_rng.bit_generator.state == expected_rng.bit_generator.state
 
 
 @pytest.mark.parametrize("threads", [1, 2, 4])
