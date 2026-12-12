@@ -1,5 +1,41 @@
 # I/O contract
 
+## Optional high-depth matching (2026-11-30)
+
+New --high_depth_mode full|matched defaults full; --high_target_depth is required
+and positive for matched, independent of the branch threshold. Record original
+and sampled depth plus sampling evidence. [Full contract](HIGH_DEPTH_MATCHING.md).
+
+## Batch failure recovery (2026-11-30)
+
+The controlling recovery and resource contract is
+[Batch failure policy](BATCH_FAILURE_POLICY.md). It covers all raw-query and
+reference/update stages, fixed application workers, bounded suspected-OOM retries,
+idempotent publication and explicit partial failure without changing scoring science.
+
+## Compact retention (2026-11-29)
+
+One --result_storage compact|lossless selector, both compressed; compact is the
+default. Score-level evidence in one gzip per query; one batch parameter file.
+See [contract](COMPACT_QUERY_RESULTS.md) for contents, readers and validation.
+
+## 2026-11-29 Lossless raw-query results
+
+Raw-query chunk 1.4.0 defaults to lossless storage with explicit legacy comparison
+mode. Standard gzip retains the complete NPY stream; an outdir-scoped immutable
+coordinate pool deduplicates edges/lengths/windows for identical layout/GCF/window
+settings. Query-specific layout and all tables/audits remain local. Reader/export,
+identity, concurrent publication and acceptance rules:
+[LOSSLESS_QUERY_RESULTS.md](LOSSLESS_QUERY_RESULTS.md).
+
+## 2026-11-21 Computed chunked CRAM SQL index
+
+User requests rebuilding the three-input catalog with program-calculated depth,
+coverage and full R1/R2 capacity metrics while preserving existing SQL fields.
+See [the controlling contract](COMPUTED_CRAM_INDEX.md) for calculation, chunking,
+compatibility, provenance, failure and acceptance requirements.
+
+
 ## Capture scratch and reference-free field decoding
 
 [Reference capture I/O](REFERENCE_CAPTURE_IO.md) defines the geometry-only CRAM
@@ -226,3 +262,41 @@ and collected ledgers are restored atop SQL, one-query processes and decode reus
 Acceptance includes original-function method/threshold/plot and split-read oracle
 checks, option forwarding, real synthetic Nextflow diagnostics and native resume.
 
+
+
+## CoverageMap_RE vNext integration — 2026-11-18
+
+Continue migrated db11a9f on a local feature branch. Preserve the existing pooled
+N-slot row-mean null, Normal/Pearson AND and optional methods. Connect mate-aware
+whole-unit tolerance sampling and shared geometry through threshold outputs and
+Diagnostics. Cache is disposable, policy/source/reference keyed, and must not
+change frozen scientific arrays. Validate locally with synthetic BAM/CRAM, dense
+selected-unit oracles, all methods/grid, cold/warm/corrupt cache, low/high and
+read/fragment. Formal NHB Nextflow/resume/data tests remain user-owned.
+
+
+## Reference mate audit and configurable replacement — 2026-11-19
+
+User supplies BuildInput_all_virus_347993.csv plus c50_20261114 fna.csv/fai_path.csv
+for a new independent SQL catalog and read-label inventory. Keep every CSV row;
+never repair flags or silently filter source data. The mate-label CLI scans
+mapped primary reads at MAPQ0; it may stop after proving both labels present.
+Missing/one-sided/invalid/empty/error states require a complete scan and remain
+explicit; observed counts are not full read-count estimates. Full347993-file
+audit runs only in bounded NHB compute jobs; no full CRAM hashes or recopies.
+User supersedes earlier no-redraw choice: insufficient-reference behavior becomes
+external unscored|replace; this rerun selects replace, with per-slot replacement
+audit, deterministic RNG, complete-unit sampling, unchanged150bp tolerance and
+1000-slot denominator. Unlabelled-reference compatibility remains a separate
+user choice. Deliver prior49-query/152capacity-slot detailed tables as well.
+
+User follow-up locks final exclusion of unidentifiable mate references, with
+standalone provenance. Optional --mate-audit catalog filtering preserves original
+row IDs and rejects incomplete/error inventories. Capacity replacement is the
+only new sampling-policy parameter; no fallback guessing of unlabelled mates.
+# 2026-11-28 Raw query chunk interface
+
+Manifest columns/results stay compatible. query_chunk_size positive/default100;
+query_tmp_dir default/disk; query_cpus per sequential chunk. Completed-query
+identity marker prevents partial/stale output reuse. New outdir required for
+changed successful identities. See [RAW_QUERY_CHUNKS](RAW_QUERY_CHUNKS.md).

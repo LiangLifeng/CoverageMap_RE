@@ -4,6 +4,8 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
 import csv
 import gzip
 import hashlib
@@ -12,11 +14,15 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from statistics import fmean, pstdev
 from tempfile import NamedTemporaryFile
 from textwrap import shorten
 
-VERSION = '1.3.0'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from result_storage import has_array, open_array, artifact_path
+
+VERSION = '1.3.1'
 METRICS = {'jaccard': ('Jaccard similarity', 0.0), 'pearson': ('Pearson r', -1.0)}
 IDENTITY = ('query_id', 'Sample', 'GCFID')
 METRIC_FIELDS = ('mean', 'p', 'null_mean', 'null_sd', 'null_count', 'status', 'decision')
@@ -32,7 +38,8 @@ def sha(path):
 
 
 def read_table(path, fields, compressed=False):
-    opener = gzip.open if compressed else open
+    path = artifact_path(path)
+    opener = gzip.open if compressed or path.suffix == ".gz" else open
     with opener(path, 'rt', encoding='utf-8', newline='') as handle:
         reader = csv.DictReader(handle, delimiter='\t', strict=True)
         if (not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames)
@@ -111,7 +118,7 @@ def load_nulls(path, expected=100):
 
 def plot_data(row, source):
     path, task_summary = source
-    if task_summary is not None and task_summary.is_file():
+    if task_summary is not None and artifact_path(task_summary).is_file():
         saved, = read_table(task_summary, IDENTITY)
         keys = (*IDENTITY, 'actual_query_coverage', 'gcf_reference_length', 'windows', 'arm',
                 *(f'{m}_{f}' for m in METRICS for f in METRIC_FIELDS))
@@ -183,7 +190,8 @@ def coverage_data(row, source):
     reasons = [] if query is not None else ['query coverage breadth unavailable']
     path = source[0]
     names = ('reference_covered_bases.npy', 'window_lengths.npy', 'draws.tsv.gz')
-    if path is None or not all((path.parent/name).is_file() for name in names):
+    if path is None or not (path.parent/'draws.tsv.gz').is_file() or not all(
+            has_array(path.parent, name) for name in names[:2]):
         return result, reasons + ['reference coverage breadth unavailable (saved arrays/draws missing)']
     length = number(row.get('gcf_reference_length'), 1, math.inf)
     if length is None or not length.is_integer():
@@ -194,10 +202,8 @@ def coverage_data(row, source):
     slots = [int(d['draw_id']) for d in draws]
     if len(set(slots)) != len(slots) or any(not 0 <= i < expected for i in slots):
         raise ValueError('Coverage draw slot is invalid or duplicated')
-    arrays = []
-    try:
-        for name in names[:2]:
-            arrays.append(np.load(path.parent/name, mmap_mode='r', allow_pickle=False))
+    with ExitStack() as stack:
+        arrays = [stack.enter_context(open_array(path.parent, name)) for name in names[:2]]
         covered, lengths = arrays
         if (lengths.ndim != 1 or not lengths.size or lengths.dtype.kind not in 'iu'
                 or np.any(lengths <= 0) or int(lengths.sum(dtype=np.uint64)) != int(length)
@@ -206,6 +212,16 @@ def coverage_data(row, source):
                 or sorted(slots) != list(range(len(draws)))):
             raise ValueError('Coverage arrays differ from saved draw/window layout')
         values = []
+        mate_path = path.parent/'query_mate_covered_bases.npy'
+        if has_array(path.parent, mate_path.name):
+            mates = stack.enter_context(open_array(path.parent, mate_path.name))
+            if (mates.shape != (2, lengths.size) or mates.dtype.kind not in 'iu'
+                    or np.any(mates < 0) or np.any(mates > lengths)
+                    or any(d.get('mate_side') not in ('read1', 'read2') for d in draws)):
+                raise ValueError('Invalid mate-stratified coverage arrays/draws')
+            result['query_mate_mean'] = fmean(
+                int(mates[0 if d['mate_side']=='read1' else 1].sum(dtype=np.uint64))/length
+                for d in draws)
         for draw in draws:
             if draw['status'] != 'READY':
                 continue
@@ -218,16 +234,14 @@ def coverage_data(row, source):
                           reference_max=max(values), reference_n=len(values))
         if len(values) != expected:
             reasons.append(f'reference coverage breadth: {len(values)}/{expected} READY draws')
-    finally:
-        for array in arrays:
-            array._mmap.close()
     return result, reasons
 
 
 def coverage_label(data):
     def percent(value):
         return 'NA' if value is None else f'{100*value:.2f}%'
-    return (f"Coverage breadth (covered bp / full GCF bp): Query {percent(data['query'])}"
+    mate = (f" (mate mean {percent(data['query_mate_mean'])})" if 'query_mate_mean' in data else '')
+    return (f"Coverage breadth (covered bp / full GCF bp): Query {percent(data['query'])}{mate}"
             f"  |  Ref mean {percent(data['reference_mean'])}"
             f" [min {percent(data['reference_min'])}, max {percent(data['reference_max'])}]"
             f"; n={data['reference_n']}/{data.get('reference_expected', 100)}")
@@ -271,7 +285,9 @@ def render(row, panels, reasons, target, coverage=None):
                 ax.axvline(values[0], color=blue, linewidth=2)
                 ax.set_yticks([])
             else:
+                span = max(max(values)-min(values), .012)
                 ax.hist(values, bins=min(18, max(5, round(math.sqrt(len(values))))),
+                        range=(max(lower, min(values)-.1*span), min(1, max(values)+.1*span)),
                         density=True, color='#a8d4ec', edgecolor=blue, linewidth=.9)
             y = [.22 + ((i*37) % 101)/250 for i in range(len(values))]
             strip.scatter(values, y, s=11, color=blue, alpha=.54, linewidths=0, clip_on=False)
@@ -362,6 +378,8 @@ def plot_one(item):
         return dict(result, plot_status='PLOTTED_WITH_GAPS' if reasons else 'PLOTTED',
                     reason=' | '.join(reasons), plot_path=str(target.relative_to(output)), plot_sha256=sha(target),
                     null_sha256=null_sha, **{m+'_reference_n': len(panels[m]['values']) for m in METRICS})
+    except MemoryError:
+        raise
     except Exception as error:
         return dict(result, plot_status='ERROR', reason=f'{type(error).__name__}: {error}')
 
@@ -439,6 +457,10 @@ def main():
     args = parser.parse_args()
     try:
         return run(args)
+    except MemoryError:
+        parser.exit(137, 'ERROR: Memory allocation failed\n')
+    except BrokenProcessPool as error:
+        parser.exit(75, f'ERROR: Plot worker terminated abruptly: {error}\n')
     except (ValueError, OSError, KeyError, csv.Error) as error:
         parser.exit(2, f'ERROR: {error}\n')
 

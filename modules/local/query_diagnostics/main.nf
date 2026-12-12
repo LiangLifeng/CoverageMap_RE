@@ -21,7 +21,7 @@ process QUERY_DIAGNOSTICS {
     mkdir diagnostics
     rc=0
     query_similarity_plot.py --summary "${collected}/summary.tsv" --decision-methods "${collected}/decision_methods.tsv" --methods "${params.jaccard_methods}" --outdir diagnostics \\
-        --staged-nulls nulls --staged-ids query_ids.txt --jobs ${task.cpus} \\
+        --staged-nulls nulls --staged-ids query_ids.txt --jobs ${params.diagnostics_cpus} \\
         2>diagnostics/plot_stderr.log || rc=\$?
     printf '%s\\n' "\$rc" > diagnostics/plot_exit_code.txt
     version=\$(query_similarity_plot.py --version)

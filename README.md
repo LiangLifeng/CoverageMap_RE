@@ -1,3 +1,33 @@
+> **Native Query Engine V2.2** is the frozen NHB query release. Start new runs from the [NHB V2.2 run guide](docs/NHB_NATIVE_QUERY_V2_2.md). See the [version and acceptance notes](docs/NATIVE_QUERY_V2_2.md) for the exact source and library fingerprints.
+>
+> [NHB site configuration and recovery](docs/NHB_QUERY_EXECUTION.md) covers scheduling and task recovery, including exit 140 retries.
+
+> **High-depth matching:** keep `--high_depth_mode full` for the original comparison, or use `--high_depth_mode matched --high_target_depth 5` to sample query and references at matched depth. The target is R1+R2 combined, independent of `--depth_threshold`. See [sampling, evidence and capacity rules](docs/HIGH_DEPTH_MATCHING.md).
+
+> **Parallel reference/update:** [independent reference lifecycle and NHB guide](docs/REFERENCE_UPDATE_DAG.md). Use `--run_mode update` to add missing compatible GCFs without the original plan or `-resume`. Existing published groups are reused; the new reference DAG distributes metadata checks and source shards.
+
+> Independent raw-query 1.4.0 adds lossless result arrays and shared coordinates.
+> See [storage format, legacy export and validation](docs/LOSSLESS_QUERY_RESULTS.md).
+> Historical vNext handoff: [1.3.2](docs/RAW_QUERY_VNEXT_HANDOFF.md).
+
+The new chunk entry defaults to `--result_storage lossless`; use a fresh outdir/work.
+`--result_storage legacy` retains the original file encoding for comparisons.
+Small result/audit tables and all numerical values are retained. NPY files become
+`.npy.gz`; coordinates live once in `outdir/coordinates/`, with relative locators
+in each query's `result_storage.json`. Keep the complete outdir together.
+The updated diagnostic reader streams compressed arrays to owned `TMPDIR` scratch
+before memory mapping, then closes/removes them. NHB uses `/disk`.
+
+To export an independent query with the exact original NPY/TSV bytes, run:
+
+```bash
+python -B bin/result_storage.py export --query-dir /absolute/new_results/queries/q00000001 --output /absolute/new_export
+```
+
+The export directory must not exist. This command never edits the source result.
+The scoring calculations still construct the same dense arrays; compression
+changes persistent storage, not the scoring algorithm's peak memory requirement.
+
 # CoverageMap
 
 ## Automatic whole-GCF reference batches
@@ -242,3 +272,9 @@ Pearson is available as `--distance correlation` (distance = 1 - r).
 Use `evaluate --matrices /absolute/existing/matrices --outdir /absolute/new/output`
 to add this distance without rebuilding coverage. See the [Pearson contract](docs/BIN_COUNT_PEARSON.md)
 for undefined-profile diagnostics and saved-matrix validation.
+# Raw query chunk execution
+
+The raw_query entry now accepts `--query_chunk_size 100 --query_tmp_dir /disk`.
+Each Slurm task handles consecutive queries sequentially; every query's temporary
+geometry and files are removed before the next query. Final results remain under
+outdir/queries. See [the execution and resume contract](docs/RAW_QUERY_CHUNKS.md).

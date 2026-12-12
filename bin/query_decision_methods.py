@@ -15,6 +15,9 @@ import json
 import math
 from pathlib import Path
 from statistics import NormalDist
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 
@@ -198,6 +201,12 @@ def evaluate_saved(directory, summary, *, methods='normal', alpha=.05,
                    bootstrap_replicates=1000, bootstrap_confidence=.95, seed=401):
     """Score a finished query without decoding BAM/CRAM or changing its draws."""
     directory = Path(directory)
+    from bin import compact_query_results as compact
+    if (directory / compact.FILE).is_file():
+        evidence = compact.load(directory)
+        return evaluate(summary, evidence['draws'], evidence['null'], methods=methods, alpha=alpha,
+                        bootstrap_replicates=bootstrap_replicates,
+                        bootstrap_confidence=bootstrap_confidence, seed=seed)
     draws_file, null_file = directory/'draws.tsv.gz', directory/'null.tsv.gz'
     draws, nulls = (_read_table(draws_file), _read_table(null_file)) if (
         draws_file.is_file() and null_file.is_file()) else ([], [])
@@ -209,8 +218,8 @@ def evaluate_saved(directory, summary, *, methods='normal', alpha=.05,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', type=Path, required=True,
-                        help='Completed v2 query output root with queries/<query_id>/summary.json')
-    parser.add_argument('--out', type=Path, required=True, help='New TSV output path')
+                        help='Query output root containing compact or full query results')
+    parser.add_argument('--out', type=Path, required=True, help='New TSV output path; .gz compresses the export')
     parser.add_argument('--methods', default='normal,empirical,minimum,bootstrap')
     parser.add_argument('--alpha', type=float, default=.05)
     parser.add_argument('--bootstrap-replicates', type=int, default=1000)
@@ -225,17 +234,26 @@ def main():
     if args.out.exists():
         parser.error('Output already exists; choose a new file')
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open('w', encoding='utf-8', newline='') as handle:
+    opener = gzip.open if args.out.suffix == '.gz' else open
+    with opener(args.out, 'wt', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS, delimiter='\t',
                                 lineterminator='\n', extrasaction='raise')
         writer.writeheader()
         for directory in sorted(root.iterdir()):
             if not directory.is_dir():
                 continue
-            summary_file = directory/'summary.json'
+            from bin import compact_query_results as compact
+            from bin.result_storage import artifact_path, read_text
+            if (directory / compact.FILE).is_file():
+                evidence = compact.load(directory)
+                writer.writerows(evaluate(evidence['result'], evidence['draws'], evidence['null'],
+                    methods=args.methods, alpha=args.alpha, bootstrap_replicates=args.bootstrap_replicates,
+                    bootstrap_confidence=args.bootstrap_confidence, seed=args.seed))
+                continue
+            summary_file = artifact_path(directory/'summary.json')
             if not summary_file.is_file():
                 raise ValueError('Missing completed query summary: ' + str(directory))
-            summary = json.loads(summary_file.read_text())
+            summary = json.loads(read_text(summary_file))
             writer.writerows(evaluate_saved(directory, summary, methods=args.methods,
                                             alpha=args.alpha, bootstrap_replicates=args.bootstrap_replicates,
                                             bootstrap_confidence=args.bootstrap_confidence, seed=args.seed))

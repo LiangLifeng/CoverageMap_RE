@@ -1,5 +1,15 @@
 # DEV_RULES
 
+## Current high-depth matching task (2026-11-30)
+
+Develop on the isolated high-depth-matching feature branch, validate locally,
+then identical-SHA NHB synthetic tests. The user additionally authorizes real
+validation with the exact 102-query manifest in HIGH_DEPTH_MATCHING.md; this
+supersedes the earlier synthetic-only limitation for that manifest. Preserve
+other tasks, old code/results and all inputs. No GitHub publication is requested.
+
+## Earlier baseline task
+
 Use existing feature branch; local synthetic fixtures only, then exact-SHA NH synthetic tests. Do not run demo CRAMs or submit Slurm in this task. No source edits on NH. Existing global hpc-rule/loop-engineering files were not found in prior searched Codex roots; explicit project rules apply.
 
 ## Automatic whole-GCF batches — 2026-11-11
